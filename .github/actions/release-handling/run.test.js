@@ -326,6 +326,27 @@ test('W6: publishing a draft sends prerelease true for a suffix tag and no prere
   assert.equal('prerelease' in prod.calls.updateRelease[0], false);
 });
 
+test('W7: reassert keeps a pre-release-flagged Release from taking Latest ' +
+  '(prerelease output of the release job)', async () => {
+  const list = [rel('v3.8.0', { id: 380 }), rel('v3.9.0', { draft: true, id: 900 })];
+  const flagged = await runReassert('v3.9.0', list, {
+    releaseAction: 'publish',
+    releaseId: '900',
+    releasePrerelease: 'true',
+  });
+  assert.equal(flagged.calls.updateRelease.length, 1);
+  assert.equal(flagged.calls.updateRelease[0].release_id, 380);
+  assert.equal(flagged.calls.updateRelease[0].make_latest, 'true');
+
+  const plain = await runReassert('v3.9.0', list, {
+    releaseAction: 'publish',
+    releaseId: '900',
+    releasePrerelease: 'false',
+  });
+  assert.equal(plain.calls.updateRelease.length, 1);
+  assert.equal(plain.calls.updateRelease[0].release_id, 900);
+});
+
 // ---------------------------------------------------------------------------
 // Group G: fault injection and coverage gaps (U6d)
 // ---------------------------------------------------------------------------

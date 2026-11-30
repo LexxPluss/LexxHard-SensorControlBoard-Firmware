@@ -729,6 +729,23 @@ test('M3: the input list is not mutated and a second merge gives the same result
   assert.deepEqual(mergeRelease(appended, made), appended);
 });
 
+test('M5: mergeRelease appends the made Release when only a same-tag entry with another id exists ' +
+  '(existence is decided by id)', () => {
+  const draft = { id: 901, tag_name: 'v3.9.0', draft: true };
+  const published = { id: 380, tag_name: 'v3.8.0', draft: false, prerelease: false };
+  const list = [draft, published];
+  const made = { id: 900, tag_name: 'v3.9.0', draft: false, prerelease: false };
+  const merged = mergeRelease(list, made);
+  assert.notEqual(merged, list);
+  assert.equal(merged.length, 3);
+  assert.deepEqual(merged, [draft, published, made]);
+  assert.equal(list.length, 2);
+  assert.deepEqual(list, [
+    { id: 901, tag_name: 'v3.9.0', draft: true },
+    { id: 380, tag_name: 'v3.8.0', draft: false, prerelease: false },
+  ]);
+});
+
 // ---------------------------------------------------------------------------
 // Group M: publish payload
 // ---------------------------------------------------------------------------
