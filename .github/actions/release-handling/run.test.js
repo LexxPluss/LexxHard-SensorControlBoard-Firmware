@@ -493,3 +493,13 @@ test('G13: an unknown or undefined mode fails without calling github (run.js:111
     assertNoGithubCalls(fake);
   }
 });
+
+test('G15: reassert fails and sends no Latest update when the tag lookup fails with anything but 404 (Q20, run.js:91-93)', async () => {
+  const list = [rel('v3.9.0', { draft: true, id: 900 }), rel('v3.8.0', { id: 380 })];
+  for (const options of [{ tagLookupError: 500 }, { tagLookupError: 403 }, { tagLookupNetworkError: true }]) {
+    const fake = await runReassert('v3.9.0', list, { releaseAction: 'skip', releaseId: '' }, options);
+    assert.equal(fake.failures.length, 1);
+    assert.match(fake.failures[0], /could not look up the Release of v3\.9\.0/);
+    assert.equal(fake.calls.updateRelease.length, 0);
+  }
+});

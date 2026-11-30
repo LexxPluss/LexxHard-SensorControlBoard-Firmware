@@ -89,6 +89,10 @@ async function reassert({ github, context, core, tag, releaseAction, releaseId, 
         list = mergeRelease(list, data);
       }
     } catch (error) {
+      if (error.status !== 404) {
+        core.setFailed(`could not look up the Release of ${tag}: ${error.message}`);
+        return;
+      }
       core.info(`No published Release for ${tag}: ${error.message}`);
     }
   }
