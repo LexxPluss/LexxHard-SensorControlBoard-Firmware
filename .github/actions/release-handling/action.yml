@@ -23,6 +23,15 @@ inputs:
     required: false
     default: ''
 outputs:
+  cls:
+    description: "Tag class: v, v-suffix, prod or invalid (parse mode)"
+    value: ${{ steps.run.outputs.cls }}
+  id:
+    description: Customer id of a prod tag, empty for other classes (parse mode)
+    value: ${{ steps.run.outputs.id }}
+  version:
+    description: MAJOR.MINOR.PATCH of the tag without a suffix (parse mode)
+    value: ${{ steps.run.outputs.version }}
   action:
     description: skip, publish, create or fail (release mode)
     value: ${{ steps.run.outputs.action }}

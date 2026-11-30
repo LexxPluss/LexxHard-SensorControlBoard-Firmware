@@ -9,6 +9,8 @@ async function listReleases(github, owner, repo) {
 async function parse(core, tag) {
   const p = parseTag(tag);
   core.setOutput('cls', p.cls);
+  core.setOutput('id', p.id ?? '');
+  core.setOutput('version', p.version ?? '');
   if (p.cls === 'invalid') {
     core.setFailed(p.reason);
   }
