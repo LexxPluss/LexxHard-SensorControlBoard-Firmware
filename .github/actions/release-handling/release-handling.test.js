@@ -745,3 +745,16 @@ test('M4: the publish payload carries prerelease true for a suffix tag only', ()
   assert.deepEqual(prod, { draft: false, make_latest: 'false' });
   assert.equal('prerelease' in prod, false);
 });
+
+// ---------------------------------------------------------------------------
+// Group G: input guard
+// ---------------------------------------------------------------------------
+
+test('G14: parseTag of a non-string is invalid with a reason and never throws (non-string guard)', () => {
+  for (const value of [undefined, null, 42]) {
+    const parsed = parseTag(value);
+    assert.equal(parsed.cls, 'invalid');
+    assert.equal(typeof parsed.reason, 'string');
+    assert.notEqual(parsed.reason, '');
+  }
+});

@@ -29,12 +29,30 @@ function notFound() {
 //   tagLookup       getReleaseByTag result. undefined: computed from list (published Release of the tag, else 404);
 //                   a Release object: returned as is; null: forced 404.
 //   tagLookupError  numeric status (e.g. 500): getReleaseByTag throws an Error with that .status.
-function makeFake(list, { tagLookup, tagLookupError } = {}) {
+//   tagLookupNetworkError  true: getReleaseByTag throws an Error without .status.
+//   listError, createError, updateError  paginate, createRelease and updateRelease throw an Error with this numeric
+//                   .status; null: an Error without .status (network error); undefined: no error.
+function apiError(status) {
+  const error = new Error(status === null ? 'Network failure' : `API failed with ${status}`);
+  if (status !== null) {
+    error.status = status;
+  }
+  return error;
+}
+
+function makeFake(
+  list,
+  { tagLookup, tagLookupError, tagLookupNetworkError = false, listError, createError, updateError } = {},
+) {
   const calls = { listReleases: [], getReleaseByTag: [], createRelease: [], updateRelease: [] };
   const listReleases = () => {};
   const github = {
     paginate: async (fn, params) => {
       assert.equal(fn, listReleases);
+      if (listError !== undefined) {
+        calls.listReleases.push(params);
+        throw apiError(listError);
+      }
       calls.listReleases.push(params);
       return list.map((r) => ({ ...r }));
     },
@@ -43,6 +61,9 @@ function makeFake(list, { tagLookup, tagLookupError } = {}) {
         listReleases,
         getReleaseByTag: async (params) => {
           calls.getReleaseByTag.push(params);
+          if (tagLookupNetworkError) {
+            throw apiError(null);
+          }
           if (tagLookupError !== undefined) {
             const error = new Error(`Lookup failed with ${tagLookupError}`);
             error.status = tagLookupError;
@@ -57,10 +78,16 @@ function makeFake(list, { tagLookup, tagLookupError } = {}) {
         },
         createRelease: async (params) => {
           calls.createRelease.push(params);
+          if (createError !== undefined) {
+            throw apiError(createError);
+          }
           return { data: { id: 9001, tag_name: params.tag_name, draft: false, prerelease: params.prerelease } };
         },
         updateRelease: async (params) => {
           calls.updateRelease.push(params);
+          if (updateError !== undefined) {
+            throw apiError(updateError);
+          }
           const old = list.find((r) => r.id === params.release_id);
           return {
             data: {
@@ -297,4 +324,172 @@ test('W6: publishing a draft sends prerelease true for a suffix tag and no prere
   const prod = await runRelease('prod/acme/v0.1.0', [rel('prod/acme/v0.1.0', { draft: true, id: 903 })]);
   assert.equal(prod.calls.updateRelease.length, 1);
   assert.equal('prerelease' in prod.calls.updateRelease[0], false);
+});
+
+// ---------------------------------------------------------------------------
+// Group G: fault injection and coverage gaps (U6d)
+// ---------------------------------------------------------------------------
+
+const { decideAction } = require('./release-handling.js');
+
+// A numeric status, or null for an error without .status (network error).
+const FAILURES = [404, 422, 500, null];
+
+function invoke(fake, args) {
+  return run({ github: fake.github, context: fake.context, core: fake.core, ...args });
+}
+
+function rejectsWith(promise, status) {
+  return assert.rejects(promise, (error) => {
+    assert.equal(error.status, status === null ? undefined : status);
+    return true;
+  });
+}
+
+function assertNoGithubCalls(fake) {
+  for (const [name, recorded] of Object.entries(fake.calls)) {
+    assert.equal(recorded.length, 0, name);
+  }
+}
+
+test('G1: release mode aborts without any write when the list fails (list failure, run.js:25)', async () => {
+  for (const status of FAILURES) {
+    const fake = makeFake([], { listError: status });
+    await rejectsWith(invoke(fake, { mode: 'release', tag: 'v3.9.0' }), status);
+    assert.equal(fake.calls.getReleaseByTag.length, 0);
+    assert.equal(fake.calls.createRelease.length, 0);
+    assert.equal(fake.calls.updateRelease.length, 0);
+    assert.deepEqual(fake.outputs, {});
+    assert.equal(fake.failures.length, 0);
+  }
+});
+
+test('G2: reassert mode rejects when the list fails (list failure in reassert, run.js:76)', async () => {
+  for (const status of FAILURES) {
+    const fake = makeFake([], { listError: status });
+    await rejectsWith(invoke(fake, { mode: 'reassert', tag: 'v3.9.0', releaseAction: 'skip', releaseId: '' }), status);
+    assert.equal(fake.calls.updateRelease.length, 0);
+    assert.equal(fake.calls.getReleaseByTag.length, 0);
+    assert.equal(fake.failures.length, 0);
+  }
+});
+
+test('G3: release mode creates when the repository has no Release (empty list)', async () => {
+  const fake = await runRelease('v3.9.0', []);
+  assert.equal(fake.calls.createRelease.length, 1);
+  assert.equal(fake.outputs.action, 'create');
+});
+
+test('G4: reassert mode with an empty list has no Latest target (run.js:96-99)', async () => {
+  const fake = await runReassert('v3.9.0', [], { releaseAction: 'skip' });
+  assert.ok(fake.infos.includes('No Latest target'));
+  assert.equal(fake.calls.updateRelease.length, 0);
+  assert.equal(fake.failures.length, 0);
+});
+
+test('G5: release mode fails on a lookup error other than 404 (run.js:41-46)', async () => {
+  for (const status of [403, 422, null]) {
+    const options = status === null ? { tagLookupNetworkError: true } : { tagLookupError: status };
+    const fake = await runRelease('v3.9.0', [rel('v3.8.0')], options);
+    assert.equal(fake.failures.length, 1);
+    assert.match(fake.failures[0], /^could not look up the Release of v3\.9\.0: /);
+    assert.equal(fake.outputs.action, 'fail');
+    assert.equal(fake.outputs.release_id, '');
+    assert.equal(fake.outputs.prerelease, '');
+    assert.equal(fake.calls.createRelease.length, 0);
+  }
+});
+
+test('G6: a failing create rejects and leaves the outputs unset (create failure)', async () => {
+  for (const status of [422, 500]) {
+    const fake = makeFake([rel('v3.8.0')], { createError: status });
+    await rejectsWith(invoke(fake, { mode: 'release', tag: 'v3.9.0' }), status);
+    assert.equal(fake.calls.createRelease.length, 1);
+    assert.equal(fake.calls.updateRelease.length, 0);
+    assert.deepEqual(fake.outputs, {});
+  }
+});
+
+test('G7: a failing publish rejects and leaves the outputs unset (publish failure)', async () => {
+  for (const status of [404, 422, 500]) {
+    const fake = makeFake([rel('v3.9.0', { draft: true, id: 900 }), rel('v3.8.0')], { updateError: status });
+    await rejectsWith(invoke(fake, { mode: 'release', tag: 'v3.9.0' }), status);
+    assert.equal(fake.calls.updateRelease.length, 1);
+    assert.equal(fake.calls.createRelease.length, 0);
+    assert.deepEqual(fake.outputs, {});
+  }
+});
+
+test('G8: reassert falls back to the highest published version on a 404 lookup (run.js:91-93)', async () => {
+  const list = [
+    rel('v3.9.0', { id: 900 }),
+    rel('v3.8.0', { id: 380 }),
+    rel('v4.0.0-rc1', { prerelease: true, id: 401 }),
+    rel('v5.0.0', { draft: true, id: 500 }),
+    rel('prod/acme/v9.0.0', { id: 99 }),
+  ];
+  const fake = await runReassert('v3.9.0', list, { releaseAction: 'skip' }, { tagLookup: null });
+  assert.equal(fake.infos.length, 1);
+  assert.ok(fake.infos[0].startsWith('No published Release for v3.9.0: '));
+  assert.equal(fake.calls.updateRelease.length, 1);
+  assert.equal(fake.calls.updateRelease[0].release_id, 900);
+  assert.equal(fake.calls.updateRelease[0].make_latest, 'true');
+  assert.equal(fake.failures.length, 0);
+});
+
+test('G9: reassert rejects after one call when the final Latest update fails (run.js:101)', async () => {
+  for (const status of [404, 422, 500]) {
+    const fake = makeFake([rel('v3.2.0', { id: 321 })], { updateError: status });
+    await rejectsWith(
+      invoke(fake, { mode: 'reassert', tag: 'v3.2.0', releaseAction: 'skip', releaseId: '' }),
+      status,
+    );
+    assert.equal(fake.calls.updateRelease.length, 1);
+    assert.equal(fake.failures.length, 0);
+  }
+});
+
+test('G10: release mode fails on two drafts of the tag (Q7, run.js:26-28)', async () => {
+  const list = [rel('v3.9.0', { draft: true, id: 900 }), rel('v3.9.0', { draft: true, id: 901 })];
+  const fake = await runRelease('v3.9.0', list);
+  assert.deepEqual(fake.failures, [decideAction('v3.9.0', list).reason]);
+  assert.equal(fake.outputs.action, 'fail');
+  assert.equal(fake.calls.createRelease.length, 0);
+  assert.equal(fake.calls.updateRelease.length, 0);
+});
+
+test('G11: reassert fails when create or publish reports no Release id (run.js:78-81)', async () => {
+  for (const action of ['create', 'publish']) {
+    const fake = await runReassert('v3.9.0', [rel('v3.8.0')], { releaseAction: action, releaseId: '' });
+    assert.deepEqual(fake.failures, [`the release job reported ${action} without a Release id`]);
+    assert.equal(fake.calls.updateRelease.length, 0);
+    assert.equal(fake.calls.getReleaseByTag.length, 0);
+  }
+});
+
+test('G12: parse mode classifies the tag and fails only an invalid one (run.js:9-15, 106)', async () => {
+  const bad = makeFake([]);
+  await invoke(bad, { mode: 'parse', tag: 'v3.9' });
+  assert.equal(bad.outputs.cls, 'invalid');
+  assert.equal(bad.failures.length, 1);
+  assert.notEqual(bad.failures[0], '');
+  assertNoGithubCalls(bad);
+
+  const expected = { 'v3.8.0': 'v', 'v3.4.0-rc1-fat': 'v-suffix', 'prod/acme/v0.1.0': 'prod' };
+  for (const [tag, cls] of Object.entries(expected)) {
+    const fake = makeFake([]);
+    await invoke(fake, { mode: 'parse', tag });
+    assert.equal(fake.outputs.cls, cls);
+    assert.equal(fake.failures.length, 0);
+    assertNoGithubCalls(fake);
+  }
+});
+
+test('G13: an unknown or undefined mode fails without calling github (run.js:111-113)', async () => {
+  for (const mode of ['foo', undefined]) {
+    const fake = makeFake([]);
+    await invoke(fake, { mode, tag: 'v3.9.0' });
+    assert.deepEqual(fake.failures, [`unknown mode '${mode}'`]);
+    assertNoGithubCalls(fake);
+  }
 });
