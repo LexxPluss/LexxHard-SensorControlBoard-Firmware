@@ -301,8 +301,11 @@ test('W4: release mode creates once with the usual payload when the tag lookup f
 test('W5: release mode fails and creates nothing when the tag lookup errors with 500', async () => {
   const fake = await runRelease('v3.9.0', [rel('v3.8.0')], { tagLookupError: 500 });
   assert.equal(fake.failures.length, 1);
+  assert.match(fake.failures[0], /^could not look up the Release of v3\.9\.0: /);
+  assert.equal(fake.outputs.action, 'fail');
+  assert.equal(fake.outputs.release_id, '');
+  assert.equal(fake.outputs.prerelease, '');
   assert.equal(fake.calls.createRelease.length, 0);
-  assert.notEqual(fake.outputs.action, 'create');
 });
 
 test('W6: publishing a draft sends prerelease true for a suffix tag and no prerelease otherwise', async () => {
