@@ -22,32 +22,14 @@
 		clock-gpios = <&gpioj 1 GPIO_ACTIVE_HIGH>;
 		data-settle-ms = <2000>;
 		sensor-boot-ms = <2000>;
-		/* PROVISIONAL, and unresolved in the cliff wire contract. Stated
-		 * here rather than defaulted in firmware so that the number is
-		 * visible in a diff and has an owner; it must be replaced by an
-		 * approved value before release.
-		 *
-		 * 20 ms asks for 50 Hz per cliff corner, the rate the consumer
-		 * expects. It is a target, not a measured property of this image:
-		 * the only 20 ms measurement (E3, 49.95 Hz per corner, about 18 %
-		 * of cycles late) ran four L4 with no grid sensor on the bus. One
-		 * round of four L4 reads took about 15.3 ms there, and a grid read
-		 * adds about 7.5 ms, so a cycle that also collects a grid cannot
-		 * meet 20 ms. The scheduler then runs at the pace of the work and
-		 * counts each late cycle; read cycle_overruns in `tof cliff status`
-		 * before quoting a rate. The earlier 50 ms value met every deadline
-		 * with both grid sensors running.
-		 *
-		 * The health period is independent of this one and the cliff
-		 * contract's timing profile still assumes a 50 ms cycle. */
+		/* PROVISIONAL, replace with an approved value before release. 20 ms
+		 * asks for 50 Hz per cliff corner; it is a target, and a cycle that
+		 * also reads a grid overruns it (see cycle_overruns in the shell). */
 		cycle-period-ms = <20>;
 		health-period-ms = <200>;
-		/* Also provisional. The join timeout has to cover a cycle (20 ms)
-		 * plus one blocking sensor read, and 500 ms is a generous bound
-		 * chosen to make a REFUSAL the outcome rather than a long wait;
-		 * the stack is a guess until a watermark exists, and the priority
-		 * is preemptible and below the shell so a stuck cycle cannot
-		 * starve the console. */
+		/* Also provisional. 500 ms covers a 20 ms cycle plus one blocking
+		 * read and makes a REFUSAL the outcome, not a long wait. The stack is
+		 * a guess; the priority is below the shell to keep the console alive. */
 		stop-join-timeout-ms = <500>;
 		acq-stack-size = <2048>;
 		acq-thread-priority = <7>;
@@ -69,11 +51,9 @@
 		 * carries the properties and reads neither. */
 		cliff-timing-budget-us = <15000>;
 		cliff-distance-mode = <2>;	/* MEDIUM */
-		/* THE GRID PAIR'S RATE, and provisional in the strong sense: the
-		 * sustainable rate has never been measured on this chain. 5 Hz is
-		 * below the 50 Hz cycle on purpose -- most cycles then find nothing
-		 * ready, which is the ordinary case and costs one non-blocking check.
-		 * Read only by an image that enables ENABLE_TOF_L7_ULD. */
+		/* PROVISIONAL: the grid pair's sustainable rate is unmeasured on this
+		 * chain. 5 Hz is below the 50 Hz cycle on purpose: most cycles find
+		 * nothing ready. Read only by an ENABLE_TOF_L7_ULD image. */
 		grid-frequency-hz = <5>;
 	};
 };
