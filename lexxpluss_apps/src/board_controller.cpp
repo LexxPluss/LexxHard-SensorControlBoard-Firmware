@@ -672,7 +672,11 @@ private:
     } state{STATE::HEAD0};
 };
 
+// Longest without an answer from the charger before the robot counts itself undocked. A feature
+// file may raise it; the default is the original 5 s.
+#ifndef AUTO_CHARGE_DOCKED_TIMEOUT_MS
 #define AUTO_CHARGE_DOCKED_TIMEOUT_MS 5000
+#endif
 #define CHARGER_HEARTBEAT_TIMEOUT_MS 1000
 #define IRDA_DATA_LEN 8
 #define IRDA_TX_TIMEOUT_MS 1000
