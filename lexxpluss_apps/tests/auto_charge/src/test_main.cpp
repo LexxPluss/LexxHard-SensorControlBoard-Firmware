@@ -34,11 +34,13 @@ namespace {
 using lexxhard::board_controller::auto_charge_decision;
 using lexxhard::board_controller::auto_charge_exit_reason;
 using lexxhard::board_controller::auto_charge_inputs;
+using lexxhard::board_controller::charger_heartbeat_status;
 using lexxhard::board_controller::eval_auto_charge_transitions;
 using lexxhard::board_controller::leave_auto_charge_plan;
 using lexxhard::board_controller::plan_enter_wheel_en;
 using lexxhard::board_controller::plan_leave_auto_charge;
 using lexxhard::board_controller::plan_shutdown_wheel_en;
+using lexxhard::board_controller::wants_auto_charge;
 using lexxhard::board_controller::wheel_en_action;
 
 using input_field = bool auto_charge_inputs::*;
@@ -506,5 +508,31 @@ ZTEST(power_control_auto_charge, test_shutdown_wheel_en_does_nothing_in_standard
     }
 }
 #endif
+
+ZTEST(power_control_auto_charge, test_wants_auto_charge_needs_all_three_conditions)
+{
+    // The one combination that asks: guard over, docked, battery chargeable.
+    constexpr bool either[] = {false, true};
+    for (const bool guard : either) {
+        for (const bool docked : either) {
+            for (const bool chargable : either) {
+                zassert_equal(wants_auto_charge(guard, docked, chargable), !guard && docked && chargable,
+                              "guard %d docked %d chargable %d", guard, docked, chargable);
+            }
+        }
+    }
+}
+
+ZTEST(power_control_auto_charge, test_heartbeat_status_keeps_bit0_and_adds_the_request_in_bit1)
+{
+    zassert_equal(charger_heartbeat_status(false, false), 0x00);
+    zassert_equal(charger_heartbeat_status(true, false), 0x01, "bit 0 as previous chargers read it");
+    zassert_equal(charger_heartbeat_status(true, true), 0x03);
+}
+
+ZTEST(power_control_auto_charge, test_heartbeat_status_never_requests_without_the_connector_voltage)
+{
+    zassert_equal(charger_heartbeat_status(false, true), 0x00);
+}
 
 ZTEST_SUITE(power_control_auto_charge, NULL, NULL, NULL, NULL, NULL);

@@ -28,6 +28,16 @@ if(NOT DEFINED ENABLE_LED_STRIP)
     set(ENABLE_LED_STRIP 0)
 endif()
 
+# Dasher wires the charger PLC DE to PE6, freed by the LED strips being off. PACO keeps PJ4.
+if(NOT DEFINED ENABLE_PLC_DE_ON_PE6)
+    set(ENABLE_PLC_DE_ON_PE6 1)
+endif()
+
+# Under charge current the PLC link loses heartbeats in runs; 5 s cut a 26 min bench charge short.
+if(NOT DEFINED AUTO_CHARGE_DOCKED_TIMEOUT_MS)
+    set(AUTO_CHARGE_DOCKED_TIMEOUT_MS 10000)
+endif()
+
 # Dasher has no PGV. Off is not only a fitment fact: CMakeLists.txt refuses ENABLE_LCS and ENABLE_PGV
 # together, because both claim uart4 and the pgv_en/pgv_en_n pins.
 if(NOT DEFINED ENABLE_PGV)

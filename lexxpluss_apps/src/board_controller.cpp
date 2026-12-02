@@ -672,14 +672,28 @@ private:
     } state{STATE::HEAD0};
 };
 
+// Longest without an answer from the charger before the robot counts itself undocked. A feature
+// file may raise it; the default is the original 5 s.
+#ifndef AUTO_CHARGE_DOCKED_TIMEOUT_MS
 #define AUTO_CHARGE_DOCKED_TIMEOUT_MS 5000
+#endif
 #define CHARGER_HEARTBEAT_TIMEOUT_MS 1000
 #define IRDA_DATA_LEN 8
 #define IRDA_TX_TIMEOUT_MS 1000
 
+// The heartbeat sender's stack. One auto_charger exists, so one stack does.
+K_THREAD_STACK_DEFINE(plc_heartbeat_stack, 2048);
+
 class auto_charger { // Variables Half-Implemented (Not Thermistors ADC)
 public:
     void init() {
+        // The sender has to exist before the timer can ask it for anything.
+        k_sem_init(&heartbeat_request, 0, 1);
+        k_thread_create(&heartbeat_thread, plc_heartbeat_stack,
+                        K_THREAD_STACK_SIZEOF(plc_heartbeat_stack), static_heartbeat_entry,
+                        this, nullptr, nullptr, PLC_HEARTBEAT_PRIORITY, 0, K_NO_WAIT);
+        k_thread_name_set(&heartbeat_thread, "plc_heartbeat");
+
         k_timer_init(&timer_poll_1s, static_poll_1s_callback, NULL);
         k_timer_user_data_set(&timer_poll_1s, this);
         k_timer_start(&timer_poll_1s, K_MSEC(1000), K_MSEC(1000));
@@ -689,7 +703,7 @@ public:
         dev = GET_DEV(usart6);
 
         uart_config uart_cfg = {
-            .baudrate = 4800,
+            .baudrate = PLC_BAUD,
             .parity = UART_CFG_PARITY_NONE,
             .stop_bits = UART_CFG_STOP_BITS_1,
             .data_bits = UART_CFG_DATA_BITS_8,
@@ -726,9 +740,17 @@ public:
         }
         gpio_pin_set_dt(&gpio_dev, enable ? 1 : 0);
     }
+    // The state machine's verdict for the heartbeat's request bit, refreshed on every poll.
+    void set_charge_requested(bool requested) {
+        atomic_set(&charge_requested, requested ? 1 : 0);
+    }
     void force_stop() {
         set_enable(false);
-        send_heartbeat();
+        // Withdrawn before the sender is woken: it may run at once, and the caller writes the new power state
+        // only after this returns.
+        atomic_clear(&charge_requested);
+        // Sent whether or not the charger is still seen, unlike the periodic one.
+        request_heartbeat(HEARTBEAT_FORCED);
         return;
     }
     bool is_charger_ready() const {
@@ -778,12 +800,34 @@ public:
         return;
     }
 private: // Thermistor side starts here.
+    // Runs in the system clock interrupt: it may only ask. Sending takes 17 ms
+    // and a sleep, and a sleep called from here suspends whichever thread the
+    // interrupt happened to land on.
     static void static_poll_1s_callback(struct k_timer *timer_id) {
         auto* instance = static_cast<auto_charger*>(k_timer_user_data_get(timer_id));
         if (instance) {
-            instance->poll_1s();
+            instance->request_heartbeat(HEARTBEAT_PERIODIC);
         }
         return;
+    }
+    static void static_heartbeat_entry(void *p1, void *, void *) {
+        static_cast<auto_charger*>(p1)->run_heartbeat_sender();
+    }
+    // Callable from an interrupt. Requests of one kind made before the sender
+    // wakes collapse into one heartbeat.
+    void request_heartbeat(int kind) {
+        atomic_set_bit(&heartbeat_requests, kind);
+        k_sem_give(&heartbeat_request);
+    }
+    // The only caller of send_heartbeat(), so two frames never interleave.
+    void run_heartbeat_sender() {
+        while (true) {
+            k_sem_take(&heartbeat_request, K_FOREVER);
+            const bool forced{atomic_test_and_clear_bit(&heartbeat_requests, HEARTBEAT_FORCED)};
+            const bool periodic{atomic_test_and_clear_bit(&heartbeat_requests, HEARTBEAT_PERIODIC)};
+            if (forced || (periodic && is_connected() && !is_overheat()))
+                send_heartbeat();
+        }
     }
     static void static_serial_read_callback(const struct device *uart_dev, void *user_data) {
         auto* instance = static_cast<auto_charger*>(const_cast<void*>(user_data));
@@ -817,20 +861,10 @@ private: // Thermistor side starts here.
     bool is_overheat() const {
         return connector_temp[0] > 80.0f || connector_temp[1] > 80.0f;
     }
-    void poll_1s() {          /* Function that checks the conditions of charging while the IrDA is connected */
-        if (is_connected() && !is_overheat())
-            send_heartbeat();
-    }
     void send_heartbeat() {  /* Creates the message to send to the robot using the "compose" function below */
-        uint8_t sw_state{0};
+        const uint8_t status{charger_heartbeat_status(is_connected(), atomic_get(&charge_requested) != 0)};
 
-        if (is_connected()) {
-            sw_state = 1;
-        } else {
-            sw_state = 0;
-        }
-
-        uint8_t buf[IRDA_DATA_LEN], param[3]{++heartbeat_counter, sw_state, rsoc}; // Message composed of 8 bytes, 3 bytes parameters -- Declaration
+        uint8_t buf[IRDA_DATA_LEN], param[3]{++heartbeat_counter, status, rsoc};
         s_msg.compose(buf, s_msg.HEARTBEAT, param);
 
         if (!device_is_ready(dev)) {
@@ -880,11 +914,18 @@ private: // Thermistor side starts here.
         }
 
         gpio_pin_set_dt(&gpio_comm_mode_dev, 1); // assert DE: switch PLC transceiver to TX
+        k_busy_wait(PLC_DE_SETTLE_US);
+        // Two bytes nobody needs go first. The far receiver loses the start of whatever follows a silence, nearly
+        // always under charge current (bench, 2026-12-02); these absorb that, and their idle tail lets it resync.
+        for (size_t i{0}; i < PLC_PREAMBLE_BYTES; ++i) {
+            uart_poll_out(dev, PLC_PREAMBLE);
+        }
         for (size_t i{0}; i < len; ++i) {
             uart_poll_out(dev, buf[i]);
         }
-        // Hold DE briefly so the final byte fully shifts out before returning to RX.
-        k_usleep(20);
+        // uart_poll_out() returns once the byte is queued, so up to two are
+        // still to go: one shifting, one waiting. Thread context only.
+        k_sleep(K_USEC(PLC_TX_DRAIN_US));
         gpio_pin_set_dt(&gpio_comm_mode_dev, 0); // deassert DE: back to RX
 
         return true;
@@ -897,9 +938,28 @@ private: // Thermistor side starts here.
     float connector_v{0.0f}, connector_temp[2]{0.0f, 0.0f};
     uint32_t connect_check_count{0};
     k_timer timer_poll_1s;
+    // Bits of `heartbeat_requests`; see request_heartbeat().
+    enum { HEARTBEAT_PERIODIC, HEARTBEAT_FORCED };
+    atomic_t heartbeat_requests{ATOMIC_INIT(0)};
+    // Non-zero while the robot asks the charger for current. Written by the state machine, read by the sender.
+    atomic_t charge_requested{ATOMIC_INIT(0)};
+    k_sem heartbeat_request;
+    k_thread heartbeat_thread;
     serial_message s_msg;
     static constexpr int ADDR{0b10010010}; // I2C adress for temp sensor
     static constexpr uint32_t CONNECT_THRES_COUNT{100}; // Number of times that ...
+    static constexpr uint32_t PLC_BAUD{4800};
+    // Two 10-bit characters at PLC_BAUD, in microseconds: the longest the UART
+    // can still be sending after the last uart_poll_out() returns.
+    static constexpr uint32_t PLC_TX_DRAIN_US{2U * 10U * 1000000U / PLC_BAUD};
+    // DE high to first start bit. The transceiver takes 12 carrier cycles to start driving, which is 96 us at
+    // its slowest carrier, so the previous 100 us left no margin.
+    static constexpr uint32_t PLC_DE_SETTLE_US{1000};
+    // Five carrier bits, then five idle ones: however late its start is seen, the byte still ends in idle.
+    static constexpr uint8_t PLC_PREAMBLE{0xF0};
+    static constexpr size_t PLC_PREAMBLE_BYTES{2};
+    // Below every control thread: the frame is busy-waited out byte by byte.
+    static constexpr int PLC_HEARTBEAT_PRIORITY{6};
     static constexpr float CHARGING_VOLTAGE{30.0f * 1000.0f / (9100.0f + 1000.0f)},
                            CONNECT_THRES_VOLTAGE{3.3f * 0.5f * 1000.0f / (9100.0f + 1000.0f)};
 };
@@ -1497,6 +1557,9 @@ private:
         mbd.poll();
         sl.poll();
 
+        // What the next heartbeats tell the charger. Only the two branches below that can take current raise it.
+        bool charge_requested{false};
+
         switch (state) {
         case POWER_STATE::OFF:
             if (should_turn_off() || is_lockdown) {
@@ -1589,7 +1652,8 @@ private:
                 LOG_DBG("mainboard is dead\n");
                 set_new_state(POWER_STATE::SUSPEND);
 #endif
-            } else if (!charge_guard_asserted && ac.is_docked() && bmu.is_chargable()) {
+            } else if (wants_auto_charge(charge_guard_asserted, ac.is_docked(), bmu.is_chargable())) {
+                charge_requested = true;
                 if(ac.is_charger_ready() == true){
                     LOG_DBG("docked to auto charger\n");
                     set_new_state(POWER_STATE::AUTO_CHARGE);
@@ -1687,6 +1751,8 @@ private:
                     .bmu_charging = bmu.is_charging(),
                 };
                 const auto_charge_decision decision = eval_auto_charge_transitions(in);
+                // Every reason to leave withdraws the request. The 95 % entry limit is not one of them.
+                charge_requested = decision.next == POWER_STATE::AUTO_CHARGE;
                 if (decision.next != POWER_STATE::AUTO_CHARGE) {
                     logAutoChargeExit(decision.reason);
                     if (decision.can_skip_wait_sw) {
@@ -1727,6 +1793,7 @@ private:
             }
             break;
         }
+        ac.set_charge_requested(charge_requested);
     }
     void applyWheelEnAction(const wheel_en_action action) {
         switch (action) {
