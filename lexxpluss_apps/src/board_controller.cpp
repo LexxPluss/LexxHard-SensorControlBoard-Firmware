@@ -911,6 +911,11 @@ private: // Thermistor side starts here.
 
         gpio_pin_set_dt(&gpio_comm_mode_dev, 1); // assert DE: switch PLC transceiver to TX
         k_busy_wait(PLC_DE_SETTLE_US);
+        // Two bytes nobody needs go first. The far receiver loses the start of whatever follows a silence, nearly
+        // always under charge current (bench, 2026-12-02); these absorb that, and their idle tail lets it resync.
+        for (size_t i{0}; i < PLC_PREAMBLE_BYTES; ++i) {
+            uart_poll_out(dev, PLC_PREAMBLE);
+        }
         for (size_t i{0}; i < len; ++i) {
             uart_poll_out(dev, buf[i]);
         }
@@ -943,8 +948,12 @@ private: // Thermistor side starts here.
     // Two 10-bit characters at PLC_BAUD, in microseconds: the longest the UART
     // can still be sending after the last uart_poll_out() returns.
     static constexpr uint32_t PLC_TX_DRAIN_US{2U * 10U * 1000000U / PLC_BAUD};
-    // DE high to first start bit, as the previous charger firmware allows itself.
-    static constexpr uint32_t PLC_DE_SETTLE_US{100};
+    // DE high to first start bit. The transceiver takes 12 carrier cycles to start driving, which is 96 us at
+    // its slowest carrier, so the previous 100 us left no margin.
+    static constexpr uint32_t PLC_DE_SETTLE_US{1000};
+    // Five carrier bits, then five idle ones: however late its start is seen, the byte still ends in idle.
+    static constexpr uint8_t PLC_PREAMBLE{0xF0};
+    static constexpr size_t PLC_PREAMBLE_BYTES{2};
     // Below every control thread: the frame is busy-waited out byte by byte.
     static constexpr int PLC_HEARTBEAT_PRIORITY{6};
     static constexpr float CHARGING_VOLTAGE{30.0f * 1000.0f / (9100.0f + 1000.0f)},
