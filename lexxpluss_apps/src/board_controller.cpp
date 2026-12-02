@@ -736,8 +736,15 @@ public:
         }
         gpio_pin_set_dt(&gpio_dev, enable ? 1 : 0);
     }
+    // The state machine's verdict for the heartbeat's request bit, refreshed on every poll.
+    void set_charge_requested(bool requested) {
+        atomic_set(&charge_requested, requested ? 1 : 0);
+    }
     void force_stop() {
         set_enable(false);
+        // Withdrawn before the sender is woken: it may run at once, and the caller writes the new power state
+        // only after this returns.
+        atomic_clear(&charge_requested);
         // Sent whether or not the charger is still seen, unlike the periodic one.
         request_heartbeat(HEARTBEAT_FORCED);
         return;
@@ -851,15 +858,9 @@ private: // Thermistor side starts here.
         return connector_temp[0] > 80.0f || connector_temp[1] > 80.0f;
     }
     void send_heartbeat() {  /* Creates the message to send to the robot using the "compose" function below */
-        uint8_t sw_state{0};
+        const uint8_t status{charger_heartbeat_status(is_connected(), atomic_get(&charge_requested) != 0)};
 
-        if (is_connected()) {
-            sw_state = 1;
-        } else {
-            sw_state = 0;
-        }
-
-        uint8_t buf[IRDA_DATA_LEN], param[3]{++heartbeat_counter, sw_state, rsoc}; // Message composed of 8 bytes, 3 bytes parameters -- Declaration
+        uint8_t buf[IRDA_DATA_LEN], param[3]{++heartbeat_counter, status, rsoc};
         s_msg.compose(buf, s_msg.HEARTBEAT, param);
 
         if (!device_is_ready(dev)) {
@@ -931,6 +932,8 @@ private: // Thermistor side starts here.
     // Bits of `heartbeat_requests`; see request_heartbeat().
     enum { HEARTBEAT_PERIODIC, HEARTBEAT_FORCED };
     atomic_t heartbeat_requests{ATOMIC_INIT(0)};
+    // Non-zero while the robot asks the charger for current. Written by the state machine, read by the sender.
+    atomic_t charge_requested{ATOMIC_INIT(0)};
     k_sem heartbeat_request;
     k_thread heartbeat_thread;
     serial_message s_msg;
@@ -1541,6 +1544,9 @@ private:
         mbd.poll();
         sl.poll();
 
+        // What the next heartbeats tell the charger. Only the two branches below that can take current raise it.
+        bool charge_requested{false};
+
         switch (state) {
         case POWER_STATE::OFF:
             if (should_turn_off() || is_lockdown) {
@@ -1633,7 +1639,8 @@ private:
                 LOG_DBG("mainboard is dead\n");
                 set_new_state(POWER_STATE::SUSPEND);
 #endif
-            } else if (!charge_guard_asserted && ac.is_docked() && bmu.is_chargable()) {
+            } else if (wants_auto_charge(charge_guard_asserted, ac.is_docked(), bmu.is_chargable())) {
+                charge_requested = true;
                 if(ac.is_charger_ready() == true){
                     LOG_DBG("docked to auto charger\n");
                     set_new_state(POWER_STATE::AUTO_CHARGE);
@@ -1731,6 +1738,8 @@ private:
                     .bmu_charging = bmu.is_charging(),
                 };
                 const auto_charge_decision decision = eval_auto_charge_transitions(in);
+                // Every reason to leave withdraws the request. The 95 % entry limit is not one of them.
+                charge_requested = decision.next == POWER_STATE::AUTO_CHARGE;
                 if (decision.next != POWER_STATE::AUTO_CHARGE) {
                     logAutoChargeExit(decision.reason);
                     if (decision.can_skip_wait_sw) {
@@ -1771,6 +1780,7 @@ private:
             }
             break;
         }
+        ac.set_charge_requested(charge_requested);
     }
     void applyWheelEnAction(const wheel_en_action action) {
         switch (action) {
