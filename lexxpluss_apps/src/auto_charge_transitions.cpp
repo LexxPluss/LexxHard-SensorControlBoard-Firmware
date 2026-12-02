@@ -121,4 +121,16 @@ wheel_en_action plan_shutdown_wheel_en(const POWER_STATE entering, const bool us
 #endif
 }
 
+bool wants_auto_charge(const bool charge_guard_asserted, const bool ac_docked, const bool bmu_chargable) {
+    return !charge_guard_asserted && ac_docked && bmu_chargable;
+}
+
+uint8_t charger_heartbeat_status(const bool connector_voltage_seen, const bool charge_requested) {
+    if (!connector_voltage_seen) {
+        return 0;
+    }
+    return charge_requested ? HEARTBEAT_CONNECTOR_VOLTAGE_SEEN | HEARTBEAT_CHARGE_REQUESTED
+                            : HEARTBEAT_CONNECTOR_VOLTAGE_SEEN;
+}
+
 }  // namespace lexxhard::board_controller
