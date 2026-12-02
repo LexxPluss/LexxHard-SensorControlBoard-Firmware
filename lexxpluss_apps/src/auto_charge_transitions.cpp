@@ -67,6 +67,9 @@ auto_charge_decision eval_auto_charge_transitions(const auto_charge_inputs& in) 
     if (in.is_dead) {
         return makeDecision(POWER_STATE::SUSPEND, reason::DEAD);
     }
+    if (!in.bmu_heard) {
+        return makeDecision(POWER_STATE::NORMAL, reason::BMU_SILENT);
+    }
     if (in.bmu_full_charge) {
         return makeDecision(POWER_STATE::NORMAL, reason::FULL_CHARGE);
     }
@@ -121,8 +124,9 @@ wheel_en_action plan_shutdown_wheel_en(const POWER_STATE entering, const bool us
 #endif
 }
 
-bool wants_auto_charge(const bool charge_guard_asserted, const bool ac_docked, const bool bmu_chargable) {
-    return !charge_guard_asserted && ac_docked && bmu_chargable;
+bool wants_auto_charge(const bool charge_guard_asserted, const bool ac_docked, const bool bmu_heard,
+                       const bool bmu_chargable) {
+    return !charge_guard_asserted && ac_docked && bmu_heard && bmu_chargable;
 }
 
 uint8_t charger_heartbeat_status(const bool connector_voltage_seen, const bool charge_requested) {
