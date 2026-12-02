@@ -22,20 +22,14 @@
 		clock-gpios = <&gpioj 1 GPIO_ACTIVE_HIGH>;
 		data-settle-ms = <2000>;
 		sensor-boot-ms = <2000>;
-		/* PROVISIONAL, and unresolved in the cliff wire contract. Stated
-		 * here rather than defaulted in firmware so that the number is
-		 * visible in a diff and has an owner. 20 Hz acquisition with a
-		 * 5 Hz heartbeat is the shape the contract's timing section
-		 * assumes; both must be replaced by approved values before
-		 * release. */
-		cycle-period-ms = <50>;
+		/* PROVISIONAL, replace with an approved value before release. 20 ms
+		 * asks for 50 Hz per cliff corner; it is a target, and a cycle that
+		 * also reads a grid overruns it (see cycle_overruns in the shell). */
+		cycle-period-ms = <20>;
 		health-period-ms = <200>;
-		/* Also provisional. The join timeout has to cover a cycle (50 ms)
-		 * plus one blocking sensor read, and 500 ms is a generous bound
-		 * chosen to make a REFUSAL the outcome rather than a long wait;
-		 * the stack is a guess until a watermark exists, and the priority
-		 * is preemptible and below the shell so a stuck cycle cannot
-		 * starve the console. */
+		/* Also provisional. 500 ms covers a 20 ms cycle plus one blocking
+		 * read and makes a REFUSAL the outcome, not a long wait. The stack is
+		 * a guess; the priority is below the shell to keep the console alive. */
 		stop-join-timeout-ms = <500>;
 		acq-stack-size = <2048>;
 		acq-thread-priority = <7>;
@@ -57,11 +51,9 @@
 		 * carries the properties and reads neither. */
 		cliff-timing-budget-us = <15000>;
 		cliff-distance-mode = <2>;	/* MEDIUM */
-		/* THE GRID PAIR'S RATE, and provisional in the strong sense: the
-		 * sustainable rate has never been measured on this chain. 5 Hz is
-		 * below the 20 Hz cycle on purpose -- most cycles then find nothing
-		 * ready, which is the ordinary case and costs one non-blocking check.
-		 * Read only by an image that enables ENABLE_TOF_L7_ULD. */
+		/* PROVISIONAL: the grid pair's sustainable rate is unmeasured on this
+		 * chain. 5 Hz is below the 50 Hz cycle on purpose: most cycles find
+		 * nothing ready. Read only by an ENABLE_TOF_L7_ULD image. */
 		grid-frequency-hz = <5>;
 	};
 };
