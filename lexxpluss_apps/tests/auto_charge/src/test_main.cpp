@@ -509,18 +509,54 @@ ZTEST(power_control_auto_charge, test_shutdown_wheel_en_does_nothing_in_standard
 }
 #endif
 
-ZTEST(power_control_auto_charge, test_wants_auto_charge_needs_all_three_conditions)
+ZTEST(power_control_auto_charge, test_wants_auto_charge_needs_all_four_conditions)
 {
-    // The one combination that asks: guard over, docked, battery chargeable.
+    // The one combination that asks: guard over, docked, battery still reporting, battery chargeable.
     constexpr bool either[] = {false, true};
+    int asking{0};
     for (const bool guard : either) {
         for (const bool docked : either) {
-            for (const bool chargable : either) {
-                zassert_equal(wants_auto_charge(guard, docked, chargable), !guard && docked && chargable,
-                              "guard %d docked %d chargable %d", guard, docked, chargable);
+            for (const bool heard : either) {
+                for (const bool chargable : either) {
+                    const bool asks{wants_auto_charge(guard, docked, heard, chargable)};
+                    zassert_equal(asks, !guard && docked && heard && chargable,
+                                  "guard %d docked %d heard %d chargable %d", guard, docked, heard, chargable);
+                    asking += asks ? 1 : 0;
+                }
             }
         }
     }
+    zassert_equal(asking, 1, "%d combinations ask", asking);
+}
+
+// A battery that stopped reporting ends the charge without powering the robot down: the fields that would say
+// "fault" or "full" are the ones that have gone stale.
+ZTEST(power_control_auto_charge, test_eval_auto_charge_transitions_bmu_silent_goes_normal)
+{
+    const auto_charge_decision d = eval_auto_charge_transitions(with(&auto_charge_inputs::bmu_heard, false));
+    zassert_equal(d.next, POWER_STATE::NORMAL);
+    zassert_equal(d.reason, auto_charge_exit_reason::BMU_SILENT);
+    zassert_false(d.use_software_brake);
+}
+
+// A reported fault still outranks the silence: it was true when last heard, and it powers the robot down.
+ZTEST(power_control_auto_charge, test_eval_auto_charge_transitions_bmu_failure_outranks_bmu_silent)
+{
+    auto_charge_inputs in{};
+    in.bmu_heard = false;
+    in.bmu_ok = false;
+    const auto_charge_decision d = eval_auto_charge_transitions(in);
+    zassert_equal(d.next, POWER_STATE::STANDBY);
+    zassert_equal(d.reason, auto_charge_exit_reason::BMU_FAILURE);
+}
+
+// ... and silence outranks a cached "full": the reason logged is the one that is known to be true.
+ZTEST(power_control_auto_charge, test_eval_auto_charge_transitions_bmu_silent_outranks_cached_full_charge)
+{
+    auto_charge_inputs in{};
+    in.bmu_heard = false;
+    in.bmu_full_charge = true;
+    zassert_equal(eval_auto_charge_transitions(in).reason, auto_charge_exit_reason::BMU_SILENT);
 }
 
 ZTEST(power_control_auto_charge, test_heartbeat_status_keeps_bit0_and_adds_the_request_in_bit1)

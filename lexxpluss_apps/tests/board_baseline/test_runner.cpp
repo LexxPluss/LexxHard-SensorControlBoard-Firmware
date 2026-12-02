@@ -223,12 +223,17 @@ namespace {
         uint8_t dlc100 = 8;         // decode_0x100 rejects dlc != 8 (bmu_lipy041_decode.cpp 36)
     };
     BmuFault bmu_fault;
+    // The battery sends nothing at all: the controller keeps whatever it decoded last.
+    bool bmu_silent = false;
 
     // bmu_controller input (900-901, 946-950): handle_can() -> decode_frame_power_sequence(). All frames need dlc 8
     // (decode.cpp 36, 49, 104). is_ok() (904-913) is the AND of five masked fields, true for all-zero fields;
     // is_chargable() (936-938) needs !full_charge (fail_status1 bit 6, decode.cpp 199) and rsoc_min < 95
     // (decode.cpp 207).
     void feedBmuFrames() {
+        if (bmu_silent) {
+            return;
+        }
         can_frame frame100{};
         frame100.id = 0x100;
         frame100.dlc = bmu_fault.dlc100;
@@ -1556,6 +1561,59 @@ namespace {
         expectStatuses(c, t_normal + 100, t_normal + 13000, STATUS_VOLTAGE_SEEN, "with a silent charger");
         return c.finishSpec(name);
     }
+
+    // R10: a battery that stops reporting. The robot would be asking on what the battery said five seconds ago, so
+    // it stops asking at the silence limit and asks again once the battery is heard.
+    bool scenarioR10() {
+        const std::string name = "R10 NORMAL, BMU silent: request withdrawn at the limit, back when heard";
+        Checker c;
+        c.setExpected("0x03, then 0x01 from 5.0-5.2 s into the silence for as long as it lasts, 0x03 again after");
+        if (!bootDocked(c, ADC_SENSE_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        const int64_t t_normal = transitionTime(POWER_STATE::NORMAL);
+        stepUntil(t_normal + 13000);
+        expectStatuses(c, t_normal + 10100, t_normal + 13000, STATUS_REQUESTING, "before the silence");
+        bmu_silent = true;
+        const int64_t t_silent = zephyr_stubs::virtual_time_ms;
+        stepUntil(t_silent + 20000);
+        expectStatuses(c, t_silent, t_silent + 4900, STATUS_REQUESTING, "inside the silence limit");
+        expectStatuses(c, t_silent + 5200, t_silent + 20000, STATUS_VOLTAGE_SEEN, "past the silence limit");
+        c.expect(bc::impl.state == POWER_STATE::NORMAL, "a silent battery must not change the power state");
+        bmu_silent = false;
+        const int64_t t_heard = zephyr_stubs::virtual_time_ms;
+        stepUntil(t_heard + 3000);
+        expectStatuses(c, t_heard + 1100, t_heard + 3000, STATUS_REQUESTING, "once the battery is heard again");
+        return c.finishSpec(name);
+    }
+
+    // R11: the same while charging. The charge ends at the silence limit with the request withdrawn in the forced
+    // heartbeat, the robot stays powered, and the charge guard running out does not bring the request back.
+    bool scenarioR11() {
+        const std::string name = "R11 AUTO_CHARGE, BMU silent: charge ends at the limit, no request while silent";
+        Checker c;
+        c.setExpected("NORMAL 5.00-5.04 s after the last frame, forced 0x01 at the exit, 0x01 for 13 s after it");
+        if (!bootDocked(c, ADC_CHARGING_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 600), "AUTO_CHARGE not reached");
+        const int64_t t_charging = transitions.back().poll_time;
+        stepPolls(50);
+        bmu_silent = true;
+        // The limit runs from the last frame, which the step before this one fed.
+        const int64_t t_last_frame = zephyr_stubs::virtual_time_ms - STEP_MS;
+        c.expect(stepUntilState(POWER_STATE::NORMAL, 600), "NORMAL not reached after the battery went silent");
+        const int64_t t_back = transitions.back().poll_time;
+        c.expect(t_back >= t_last_frame + 5000 && t_back <= t_last_frame + 5000 + 2 * STEP_MS,
+                 "the charge must end at the silence limit");
+        // Otherwise this would be R7's exit, the 10 s current check, and prove nothing about the silence.
+        c.expect(t_back < t_charging + 9000, "the silence must end the charge before the current check does");
+        expectForcedStatus(c, STATUS_VOLTAGE_SEEN);
+        stepUntil(t_back + 13000);
+        c.expect(bc::impl.state == POWER_STATE::NORMAL, "must stay NORMAL while the battery is silent");
+        expectStatuses(c, t_back, t_back + 13000, STATUS_VOLTAGE_SEEN, "after the exit, past the charge guard");
+        return c.finishSpec(name);
+    }
 #endif
 
     bool runScenario(const int index, const int variant) {
@@ -1611,6 +1669,8 @@ namespace {
             case 39: return scenarioR7();
             case 40: return scenarioR8();
             case 41: return scenarioR9();
+            case 42: return scenarioR10();
+            case 43: return scenarioR11();
 #endif
 #if defined(ENABLE_PUSH_MODE) && defined(BYPASS_SAFETY_LIDAR_FOR_AUTOCHARGE_TEST)
             case 18: return scenarioP1LidarAbsent();
@@ -1654,7 +1714,7 @@ int main(int argc, char** argv) {
 #ifdef BC_NEW_BUILD
     std::cout << "=== Board Controller Baseline Test Suite (new source, " << BC_NEW_BUILD_NAME << ") ===" << std::endl;
     int same = 0, diff = 0, spec_pass = 0, spec_fail = 0, harness_errors = 0;
-    constexpr int LAST_SCENARIO = 41;
+    constexpr int LAST_SCENARIO = 43;
     for (int index = 1; index <= LAST_SCENARIO; ++index) {
 #if !(defined(ENABLE_PUSH_MODE) && defined(BYPASS_SAFETY_LIDAR_FOR_AUTOCHARGE_TEST))
         if (index >= 18 && index <= 20) {

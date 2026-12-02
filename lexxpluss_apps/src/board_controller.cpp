@@ -1013,6 +1013,10 @@ public:
     bool is_chargable() const {
         return lexxhard::bmu_lipy041::is_chargable(data100, data101);
     }
+    // False once the battery has stopped reporting: every judgement above is then on cached fields.
+    bool is_heard() const {
+        return lexxhard::bmu_lipy041::power_sequence_is_heard(heard, static_cast<uint32_t>(k_uptime_get()));
+    }
     bool is_charging() const {
         return lexxhard::bmu_lipy041::is_charging(data101);
     }
@@ -1024,12 +1028,15 @@ private:
         if (!lexxhard::bmu_lipy041::decode_frame_power_sequence(frame.id, frame.data, frame.dlc,
                                                                  data100, data101, data113)) {
             LOG_WRN("bmu decode failed (power sequence): id=0x%03x dlc=%u", frame.id, frame.dlc);
+            return;
         }
+        lexxhard::bmu_lipy041::note_power_sequence_frame(heard, frame.id, static_cast<uint32_t>(k_uptime_get()));
     }
     const device *dev{nullptr};
     lexxhard::bmu_lipy041::msg_0x100 data100;
     lexxhard::bmu_lipy041::msg_0x101 data101;
     lexxhard::bmu_lipy041::msg_0x113 data113;
+    lexxhard::bmu_lipy041::power_sequence_heard heard;
 };
 
 class dcdc_converter { // Variables Implemented
@@ -1652,7 +1659,8 @@ private:
                 LOG_DBG("mainboard is dead\n");
                 set_new_state(POWER_STATE::SUSPEND);
 #endif
-            } else if (wants_auto_charge(charge_guard_asserted, ac.is_docked(), bmu.is_chargable())) {
+            } else if (wants_auto_charge(charge_guard_asserted, ac.is_docked(), bmu.is_heard(),
+                                         bmu.is_chargable())) {
                 charge_requested = true;
                 if(ac.is_charger_ready() == true){
                     LOG_DBG("docked to auto charger\n");
@@ -1744,6 +1752,7 @@ private:
                     .sl_asserted = sl.is_asserted(),
                     .emergency_stop_from_ros = mbd.emergency_stop_from_ros(),
                     .is_dead = mbd.is_dead(),
+                    .bmu_heard = bmu.is_heard(),
                     .bmu_full_charge = bmu.is_full_charge(),
                     .ac_docked = ac.is_docked(),
                     .mc_plugged = mc.is_plugged(),
@@ -1835,6 +1844,9 @@ private:
             break;
         case auto_charge_exit_reason::DEAD:
             LOG_DBG("main board or ROS dead\n");
+            break;
+        case auto_charge_exit_reason::BMU_SILENT:
+            LOG_DBG("BMU silent\n");
             break;
         case auto_charge_exit_reason::FULL_CHARGE:
             LOG_DBG("full charge\n");
