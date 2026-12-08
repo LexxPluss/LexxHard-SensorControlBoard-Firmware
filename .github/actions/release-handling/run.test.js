@@ -527,3 +527,43 @@ test('G15: reassert fails and sends no Latest update when the tag lookup fails w
     assert.equal(fake.calls.updateRelease.length, 0);
   }
 });
+
+// Group PO: parse mode outputs of id and version (unit A-1)
+
+test('PO1: parse mode outputs cls, id and version of a prod tag', async () => {
+  const fake = makeFake([]);
+  await invoke(fake, { mode: 'parse', tag: 'prod/pj-paco-xxxx-joint-1/v0.1.0' });
+  assert.equal(fake.outputs.cls, 'prod');
+  assert.equal(fake.outputs.id, 'pj-paco-xxxx-joint-1');
+  assert.equal(fake.outputs.version, '0.1.0');
+  assert.equal(fake.failures.length, 0);
+  assertNoGithubCalls(fake);
+});
+
+test('PO2: parse mode outputs cls and version and an empty id for a plain v tag', async () => {
+  const fake = makeFake([]);
+  await invoke(fake, { mode: 'parse', tag: 'v3.8.0' });
+  assert.equal(fake.outputs.cls, 'v');
+  assert.equal(fake.outputs.id, '');
+  assert.equal(fake.outputs.version, '3.8.0');
+  assert.equal(fake.failures.length, 0);
+});
+
+test('PO3: parse mode outputs the version without the suffix for a suffix tag', async () => {
+  const fake = makeFake([]);
+  await invoke(fake, { mode: 'parse', tag: 'v3.4.0-rc1-fat' });
+  assert.equal(fake.outputs.cls, 'v-suffix');
+  assert.equal(fake.outputs.id, '');
+  assert.equal(fake.outputs.version, '3.4.0');
+  assert.equal(fake.failures.length, 0);
+});
+
+test('PO4: parse mode outputs empty id and version and fails for an invalid tag', async () => {
+  const fake = makeFake([]);
+  await invoke(fake, { mode: 'parse', tag: 'prod/acme/v0.1.0-rc1' });
+  assert.equal(fake.outputs.cls, 'invalid');
+  assert.equal(fake.outputs.id, '');
+  assert.equal(fake.outputs.version, '');
+  assert.equal(fake.failures.length, 1);
+  assert.notEqual(fake.failures[0], '');
+});

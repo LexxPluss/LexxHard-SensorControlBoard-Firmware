@@ -1,0 +1,142 @@
+# Copyright (c) 2022, LexxPluss Inc.
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions are met:
+#
+# 1. Redistributions of source code must retain the above copyright notice,
+#    this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright notice,
+#    this list of conditions and the following disclaimer in the documentation
+#    and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+# ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+# WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+# DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+# ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+# (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+# LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+# ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+# (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+# SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+
+name: release-custom
+on:
+  push:
+    tags:
+      - 'prod/*/v*'
+permissions:
+  contents: read
+jobs:
+  parse:
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.parse.outputs.id }}
+      version: ${{ steps.parse.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Parse tag
+        id: parse
+        uses: ./.github/actions/release-handling
+        with:
+          mode: parse
+          tag: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check that the tag is on the prod branch
+        run: .github/scripts/check-tag-branch.sh "${{ github.sha }}" "${{ steps.parse.outputs.id }}"
+  build:
+    needs: parse
+    runs-on: lp-4core-runner
+    container:
+      image: zephyrprojectrtos/zephyr-build:v0.26.9
+      options: --user root
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v2
+      - name: build
+        id: build
+        run: |
+          set -e
+          cp -a /home/user/.cmake $HOME
+          make IN_HOST=1 WORKDIR=$(pwd) setup
+          make IN_HOST=1 WORKDIR=$(pwd) bootloader
+          make IN_HOST=1 WORKDIR=$(pwd) VERSION=${{ needs.parse.outputs.version }} firmware_initial
+          mv ./out/firmware.bin LexxHard-SensorControlBoard-Firmware-Initial-${{ needs.parse.outputs.id }}-v${{ needs.parse.outputs.version }}.bin
+          mv ./out/zephyr.signed.confirmed.bin LexxHard-SensorControlBoard-Firmware-Update-${{ needs.parse.outputs.id }}-v${{ needs.parse.outputs.version }}.bin
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-bins
+          path: |
+            LexxHard-SensorControlBoard-Firmware-Initial-${{ needs.parse.outputs.id }}-v${{ needs.parse.outputs.version }}.bin
+            LexxHard-SensorControlBoard-Firmware-Update-${{ needs.parse.outputs.id }}-v${{ needs.parse.outputs.version }}.bin
+          if-no-files-found: error
+  release:
+    needs: [parse, build]
+    runs-on: ubuntu-latest
+    outputs:
+      action: ${{ steps.handle.outputs.action }}
+      release_id: ${{ steps.handle.outputs.release_id }}
+      prerelease: ${{ steps.handle.outputs.prerelease }}
+    permissions:
+      contents: write
+    env:
+      SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-bins
+          path: .
+      - name: Create or publish release
+        id: handle
+        uses: ./.github/actions/release-handling
+        with:
+          mode: release
+          tag: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload release binaries
+        uses: alexellis/upload-assets@0.4.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INITIAL_FIRMWARE_PATH: LexxHard-SensorControlBoard-Firmware-Initial-${{ needs.parse.outputs.id }}-v${{ needs.parse.outputs.version }}.bin
+          UPDATE_FIRMWARE_PATH: LexxHard-SensorControlBoard-Firmware-Update-${{ needs.parse.outputs.id }}-v${{ needs.parse.outputs.version }}.bin
+        with:
+          asset_paths: '["${{ env.INITIAL_FIRMWARE_PATH }}", "${{ env.UPDATE_FIRMWARE_PATH }}"]'
+      - name: Notification
+        uses: act10ns/slack@v1
+        with:
+          status: ${{ job.status }}
+          steps: ${{ toJson(steps) }}
+          channel: '#div-02-robotics-ci'
+        if: always()
+  reassert:
+    needs: [parse, build, release]
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-latest-reassert
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Re-assert Latest
+        uses: ./.github/actions/release-handling
+        with:
+          mode: reassert
+          tag: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          release_action: ${{ needs.release.outputs.action }}
+          release_id: ${{ needs.release.outputs.release_id }}
+          release_prerelease: ${{ needs.release.outputs.prerelease }}
