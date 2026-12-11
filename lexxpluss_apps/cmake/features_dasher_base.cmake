@@ -10,7 +10,7 @@
 # the resolved flags of both the default and the chain-only selection (cmake -P over both, as the
 # release checklist does).
 
-# PACO uses a Roboteq SBLMG2360T motor driver with non-excitation electromagnetic brakes.
+# Dasher uses a Roboteq SBLMG2360T motor driver with non-excitation electromagnetic brakes.
 # ROS handles braking via CANopen (Gear Stop), so the firmware must not cut motor power
 # on bumper/sensor/manual-switch events.
 if(NOT DEFINED ENABLE_PUSH_MODE)
