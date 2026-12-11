@@ -143,6 +143,23 @@ bool decode_frame_bmu_info(uint32_t id, const uint8_t (&data)[8], uint8_t dlc, m
 bool decode_frame_power_sequence(uint32_t id, const uint8_t (&data)[8], uint8_t dlc,
                                   msg_0x100 &f100, msg_0x101 &f101, msg_0x113 &f113);
 
+// The BMU sends every frame once a second (KU30009 Ver.2 section 3.6). This long without one of the three frames
+// the power sequence judges on, their cached fields no longer describe the battery. Five periods: a lost frame or two
+// must not end a charge.
+inline constexpr uint32_t POWER_SEQUENCE_SILENCE_LIMIT_MS{5000};
+
+// When 0x100, 0x101 and 0x113 each last decoded, on the caller's millisecond clock (wraps; ages are differences).
+struct power_sequence_heard {
+    bool seen[3]{};
+    uint32_t at_ms[3]{};
+};
+
+// Records a frame that decoded. Ids outside the three are ignored.
+void note_power_sequence_frame(power_sequence_heard &heard, uint32_t id, uint32_t now_ms);
+
+// True while all three frames have decoded at least once and none is as old as the silence limit.
+bool power_sequence_is_heard(const power_sequence_heard &heard, uint32_t now_ms);
+
 bool is_ok(const msg_0x100 &f100, const msg_0x101 &f101, const msg_0x113 &f113);
 bool is_full_charge(const msg_0x100 &f100);
 bool is_chargable(const msg_0x100 &f100, const msg_0x101 &f101);

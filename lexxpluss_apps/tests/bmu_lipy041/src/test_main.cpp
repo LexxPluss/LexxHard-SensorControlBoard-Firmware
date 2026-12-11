@@ -833,6 +833,78 @@ ZTEST(bmu_lipy041_decode, test_decode_frame_power_sequence_id_0x113_routes_to_0x
     zassert_equal(f101.fail_status2, 0xff);  // still default: not touched by 0x113
 }
 
+// --- whether the battery is still reporting ---------------------------------
+
+using lexxhard::bmu_lipy041::note_power_sequence_frame;
+using lexxhard::bmu_lipy041::POWER_SEQUENCE_SILENCE_LIMIT_MS;
+using lexxhard::bmu_lipy041::power_sequence_heard;
+using lexxhard::bmu_lipy041::power_sequence_is_heard;
+
+ZTEST(bmu_lipy041_decode, test_heard_needs_each_of_the_three_frames_once)
+{
+    constexpr uint32_t ids[] = {0x100, 0x101, 0x113};
+    for (const uint32_t missing : ids) {
+        power_sequence_heard heard{};
+        for (const uint32_t id : ids) {
+            if (id != missing) {
+                note_power_sequence_frame(heard, id, 1000);
+            }
+        }
+        zassert_false(power_sequence_is_heard(heard, 1000), "heard without 0x%03x", missing);
+        note_power_sequence_frame(heard, missing, 1000);
+        zassert_true(power_sequence_is_heard(heard, 1000), "not heard with all three, 0x%03x last", missing);
+    }
+}
+
+ZTEST(bmu_lipy041_decode, test_heard_ends_at_the_limit_for_whichever_frame_is_oldest)
+{
+    constexpr uint32_t ids[] = {0x100, 0x101, 0x113};
+    for (const uint32_t oldest : ids) {
+        power_sequence_heard heard{};
+        note_power_sequence_frame(heard, oldest, 10000);
+        for (const uint32_t id : ids) {
+            if (id != oldest) {
+                note_power_sequence_frame(heard, id, 14000);
+            }
+        }
+        zassert_true(power_sequence_is_heard(heard, 10000 + POWER_SEQUENCE_SILENCE_LIMIT_MS - 1),
+                     "0x%03x counted silent before the limit", oldest);
+        zassert_false(power_sequence_is_heard(heard, 10000 + POWER_SEQUENCE_SILENCE_LIMIT_MS),
+                      "0x%03x still counted at the limit", oldest);
+    }
+}
+
+ZTEST(bmu_lipy041_decode, test_heard_ignores_frames_the_power_sequence_does_not_judge_on)
+{
+    power_sequence_heard heard{};
+    note_power_sequence_frame(heard, 0x100, 0);
+    note_power_sequence_frame(heard, 0x101, 0);
+    note_power_sequence_frame(heard, 0x113, 0);
+    // The rest of the burst keeps arriving; the three that matter do not.
+    note_power_sequence_frame(heard, 0x103, 6000);
+    note_power_sequence_frame(heard, 0x110, 6000);
+    note_power_sequence_frame(heard, 0x131, 6000);
+    zassert_false(power_sequence_is_heard(heard, 6000));
+}
+
+ZTEST(bmu_lipy041_decode, test_heard_runs_across_the_clock_wrapping)
+{
+    power_sequence_heard heard{};
+    const uint32_t before_wrap{UINT32_MAX - 1000};
+    note_power_sequence_frame(heard, 0x100, before_wrap);
+    note_power_sequence_frame(heard, 0x101, before_wrap);
+    note_power_sequence_frame(heard, 0x113, before_wrap);
+    zassert_true(power_sequence_is_heard(heard, before_wrap + 4999), "silent across the wrap");
+    zassert_false(power_sequence_is_heard(heard, before_wrap + 5000), "heard past the limit across the wrap");
+    zassert_true(before_wrap + 5000 < before_wrap, "the clock did not wrap in this test");
+}
+
+ZTEST(bmu_lipy041_decode, test_the_silence_limit_is_five_bmu_periods)
+{
+    // KU30009 Ver.2 section 3.6: every frame once a second.
+    zassert_equal(POWER_SEQUENCE_SILENCE_LIMIT_MS, 5000u);
+}
+
 // bmu_info()'s output formatting is not unit-tested: it calls shell_print() with the
 // full multi-line format string directly (same as the pre-AMRSW-3186 design), with no
 // intermediate buffer, to avoid adding stack usage that didn't exist before. Field

@@ -22,6 +22,8 @@
 // SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
+#include <cstdint>
+
 #include "power_state.hpp"
 
 namespace lexxhard::board_controller {
@@ -38,6 +40,9 @@ struct auto_charge_inputs {
     bool sl_asserted{false};
     bool emergency_stop_from_ros{false};
     bool is_dead{false};
+    // Every frame the battery fields come from has decoded inside the silence limit. The fields below it are
+    // cached values; without this they say what the battery was, not what it is.
+    bool bmu_heard{true};
     bool bmu_full_charge{false};
     bool ac_docked{true};
     bool mc_plugged{false};
@@ -58,6 +63,7 @@ enum class auto_charge_exit_reason {
     SAFETY_LIDAR,
     EMERGENCY_STOP_FROM_ROS,
     DEAD,
+    BMU_SILENT,
     FULL_CHARGE,
     UNDOCKED,
     MANUAL_CHARGER,
@@ -90,5 +96,18 @@ wheel_en_action plan_enter_wheel_en(POWER_STATE s, bool ksw_maintenance);
 
 // wheel_en action on entering OFF_WAIT or OFF. Push build only; the standard build never acts here.
 wheel_en_action plan_shutdown_wheel_en(POWER_STATE entering, bool use_software_brake);
+
+// NORMAL: everything an auto charge needs except the charger's voltage. The transition and the heartbeat's request
+// bit both read it, so the robot asks for exactly the charge it would accept, and asks before the voltage is there.
+// `bmu_chargable` is a cached judgement and counts only while `bmu_heard` says the battery is still reporting.
+bool wants_auto_charge(bool charge_guard_asserted, bool ac_docked, bool bmu_heard, bool bmu_chargable);
+
+// Second byte of the charger heartbeat. Bit 0 is unchanged; previous chargers switch on for any non-zero byte, so
+// they still energise for a docked robot that is not asking. Only a charger that reads bit 1 acts on the request.
+inline constexpr uint8_t HEARTBEAT_CONNECTOR_VOLTAGE_SEEN{0x01};
+inline constexpr uint8_t HEARTBEAT_CHARGE_REQUESTED{0x02};
+
+// The byte for one heartbeat. A request is never reported without the connector voltage.
+uint8_t charger_heartbeat_status(bool connector_voltage_seen, bool charge_requested);
 
 }  // namespace lexxhard::board_controller
