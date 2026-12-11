@@ -1,0 +1,12 @@
+/*
+ * Copyright (c) 2026, LexxPluss Inc.
+ * SPDX-License-Identifier: BSD-2-Clause
+ */
+
+/* Dasher wires the charger PLC transceiver's DE to PE6, the pin SPI4 uses for
+ * the front-left LED strip on PACO (where DE is PJ4). CMakeLists.txt refuses
+ * this overlay together with ENABLE_LED_STRIP. */
+
+&comm_mode {
+	gpios = <&gpioe 6 GPIO_ACTIVE_HIGH>;
+};

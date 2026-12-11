@@ -34,11 +34,13 @@ namespace {
 using lexxhard::board_controller::auto_charge_decision;
 using lexxhard::board_controller::auto_charge_exit_reason;
 using lexxhard::board_controller::auto_charge_inputs;
+using lexxhard::board_controller::charger_heartbeat_status;
 using lexxhard::board_controller::eval_auto_charge_transitions;
 using lexxhard::board_controller::leave_auto_charge_plan;
 using lexxhard::board_controller::plan_enter_wheel_en;
 using lexxhard::board_controller::plan_leave_auto_charge;
 using lexxhard::board_controller::plan_shutdown_wheel_en;
+using lexxhard::board_controller::wants_auto_charge;
 using lexxhard::board_controller::wheel_en_action;
 
 using input_field = bool auto_charge_inputs::*;
@@ -506,5 +508,67 @@ ZTEST(power_control_auto_charge, test_shutdown_wheel_en_does_nothing_in_standard
     }
 }
 #endif
+
+ZTEST(power_control_auto_charge, test_wants_auto_charge_needs_all_four_conditions)
+{
+    // The one combination that asks: guard over, docked, battery still reporting, battery chargeable.
+    constexpr bool either[] = {false, true};
+    int asking{0};
+    for (const bool guard : either) {
+        for (const bool docked : either) {
+            for (const bool heard : either) {
+                for (const bool chargable : either) {
+                    const bool asks{wants_auto_charge(guard, docked, heard, chargable)};
+                    zassert_equal(asks, !guard && docked && heard && chargable,
+                                  "guard %d docked %d heard %d chargable %d", guard, docked, heard, chargable);
+                    asking += asks ? 1 : 0;
+                }
+            }
+        }
+    }
+    zassert_equal(asking, 1, "%d combinations ask", asking);
+}
+
+// A battery that stopped reporting ends the charge without powering the robot down: the fields that would say
+// "fault" or "full" are the ones that have gone stale.
+ZTEST(power_control_auto_charge, test_eval_auto_charge_transitions_bmu_silent_goes_normal)
+{
+    const auto_charge_decision d = eval_auto_charge_transitions(with(&auto_charge_inputs::bmu_heard, false));
+    zassert_equal(d.next, POWER_STATE::NORMAL);
+    zassert_equal(d.reason, auto_charge_exit_reason::BMU_SILENT);
+    zassert_false(d.use_software_brake);
+}
+
+// A reported fault still outranks the silence: it was true when last heard, and it powers the robot down.
+ZTEST(power_control_auto_charge, test_eval_auto_charge_transitions_bmu_failure_outranks_bmu_silent)
+{
+    auto_charge_inputs in{};
+    in.bmu_heard = false;
+    in.bmu_ok = false;
+    const auto_charge_decision d = eval_auto_charge_transitions(in);
+    zassert_equal(d.next, POWER_STATE::STANDBY);
+    zassert_equal(d.reason, auto_charge_exit_reason::BMU_FAILURE);
+}
+
+// ... and silence outranks a cached "full": the reason logged is the one that is known to be true.
+ZTEST(power_control_auto_charge, test_eval_auto_charge_transitions_bmu_silent_outranks_cached_full_charge)
+{
+    auto_charge_inputs in{};
+    in.bmu_heard = false;
+    in.bmu_full_charge = true;
+    zassert_equal(eval_auto_charge_transitions(in).reason, auto_charge_exit_reason::BMU_SILENT);
+}
+
+ZTEST(power_control_auto_charge, test_heartbeat_status_keeps_bit0_and_adds_the_request_in_bit1)
+{
+    zassert_equal(charger_heartbeat_status(false, false), 0x00);
+    zassert_equal(charger_heartbeat_status(true, false), 0x01, "bit 0 as previous chargers read it");
+    zassert_equal(charger_heartbeat_status(true, true), 0x03);
+}
+
+ZTEST(power_control_auto_charge, test_heartbeat_status_never_requests_without_the_connector_voltage)
+{
+    zassert_equal(charger_heartbeat_status(false, true), 0x00);
+}
 
 ZTEST_SUITE(power_control_auto_charge, NULL, NULL, NULL, NULL, NULL);

@@ -223,12 +223,17 @@ namespace {
         uint8_t dlc100 = 8;         // decode_0x100 rejects dlc != 8 (bmu_lipy041_decode.cpp 36)
     };
     BmuFault bmu_fault;
+    // The battery sends nothing at all: the controller keeps whatever it decoded last.
+    bool bmu_silent = false;
 
     // bmu_controller input (900-901, 946-950): handle_can() -> decode_frame_power_sequence(). All frames need dlc 8
     // (decode.cpp 36, 49, 104). is_ok() (904-913) is the AND of five masked fields, true for all-zero fields;
     // is_chargable() (936-938) needs !full_charge (fail_status1 bit 6, decode.cpp 199) and rsoc_min < 95
     // (decode.cpp 207).
     void feedBmuFrames() {
+        if (bmu_silent) {
+            return;
+        }
         can_frame frame100{};
         frame100.id = 0x100;
         frame100.dlc = bmu_fault.dlc100;
@@ -252,6 +257,33 @@ namespace {
         k_msgq_put(&bc::msgq_can_bmu_pb, &frame113, K_NO_WAIT);
     }
 
+    // Second byte of every heartbeat the SCB sent, with the time the simulated charger decoded it: up to one step
+    // after it went out.
+    struct HeartbeatSeen {
+        int64_t time;
+        uint8_t status;
+    };
+    std::vector<HeartbeatSeen> heartbeats_seen;
+
+    // Status bytes of the heartbeats sent from inside the last poll() itself: the forced one on leaving AUTO_CHARGE.
+    // The periodic ones go out while the step sleeps and are not in here.
+    std::vector<uint8_t> statuses_sent_in_last_poll;
+
+    // False for a charger that hears the robot and never answers: connector voltage, but no docking.
+    bool charger_answers = true;
+
+    std::vector<uint8_t> heartbeatStatuses(const std::vector<uint8_t>& bytes) {
+        bc::serial_message decoder;
+        std::vector<uint8_t> statuses;
+        for (const uint8_t byte : bytes) {
+            uint8_t param[3];
+            if (decoder.decode(byte) && decoder.get_command(param) == bc::serial_message::HEARTBEAT) {
+                statuses.push_back(param[1]);
+            }
+        }
+        return statuses;
+    }
+
     // Charger side of the IrDA link: echo every heartbeat frame the SCB sent (816-829) back with the same counter,
     // which makes auto_charger::serial_read() refresh start_time (852-854) and keeps is_docked() true (702).
     void serviceCharger() {
@@ -264,6 +296,10 @@ namespace {
             }
             uint8_t param[3];
             if (decoder.get_command(param) != bc::serial_message::HEARTBEAT) {
+                continue;
+            }
+            heartbeats_seen.push_back({zephyr_stubs::virtual_time_ms, param[1]});
+            if (!charger_answers) {
                 continue;
             }
             uint8_t reply[8];
@@ -285,6 +321,8 @@ namespace {
         const POWER_STATE before = bc::impl.state;
         const int64_t poll_time = zephyr_stubs::virtual_time_ms;
         bc::impl.poll();
+        // serviceCharger() emptied the transmit log just before, so this is what the poll itself sent.
+        statuses_sent_in_last_poll = heartbeatStatuses(uart_sim::tx_bytes);
         if (bc::impl.state != before) {
             transitions.push_back({poll_time, before, bc::impl.state});
         }
@@ -1310,6 +1348,274 @@ namespace {
 #endif
 #endif
 
+#ifdef BC_NEW_BUILD
+    // Charge request scenarios (R). Heartbeat status: bit 0 connector voltage seen, bit 1 charge requested.
+    constexpr uint8_t STATUS_VOLTAGE_SEEN = 0x01;
+    constexpr uint8_t STATUS_REQUESTING = 0x03;
+    // Connector readings: the charger's 5 V docking sense (connected, not ready), and its charging voltage.
+    constexpr int32_t ADC_SENSE_MV = 400;
+    constexpr int32_t ADC_CHARGING_MV = 2900;
+
+    // Every heartbeat decoded in [from, to) carries `expected`, and there are at least two of them.
+    void expectStatuses(Checker& c, const int64_t from, const int64_t to, const uint8_t expected,
+                        const std::string& when) {
+        int seen = 0;
+        for (const HeartbeatSeen& h : heartbeats_seen) {
+            if (h.time < from || h.time >= to) {
+                continue;
+            }
+            ++seen;
+            if (h.status != expected) {
+                std::ostringstream os;
+                os << when << ": heartbeat at " << h.time << " ms carries status " << static_cast<int>(h.status)
+                   << ", expected " << static_cast<int>(expected);
+                c.expect(false, os.str());
+            }
+        }
+        c.expect(seen >= 2, when + ": fewer than two heartbeats, the check is not looking at anything");
+    }
+
+    // The forced heartbeat of the poll that just left AUTO_CHARGE: exactly one, carrying `expected`. The poll must
+    // also end with the request withdrawn, or a periodic heartbeat before the next poll would raise it again.
+    void expectForcedStatus(Checker& c, const uint8_t expected) {
+        c.expectEq(static_cast<int64_t>(statuses_sent_in_last_poll.size()), 1, "heartbeats sent by the exit poll");
+        if (statuses_sent_in_last_poll.size() == 1) {
+            c.expectEq(statuses_sent_in_last_poll[0], expected, "status of the forced heartbeat");
+        }
+        c.expectEq(bc::impl.ac.charge_requested, 0, "request standing at the end of the exit poll");
+    }
+
+    bool bootDocked(Checker& c, const int32_t connector_mv, const uint8_t rsoc) {
+        setupInputs();
+        lexxhard::adc_reader::stub_adc3_mv = connector_mv;
+        bmu_rsoc = rsoc;
+        if (!bootToNormal()) {
+            c.expect(false, "NORMAL not reached");
+            return false;
+        }
+        return true;
+    }
+
+    // R1: the request does not wait for the charger's voltage. With only the sense voltage on the connector the robot
+    // cannot enter AUTO_CHARGE; it must still ask once the charge guard is over, or neither side would ever start.
+    bool scenarioR1() {
+        const std::string name = "R1 NORMAL at sense voltage: request after the charge guard, before any 27 V";
+        Checker c;
+        c.setExpected("status 0x01 during the 10 s charge guard, 0x03 after it, NORMAL throughout");
+        if (!bootDocked(c, ADC_SENSE_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        const int64_t t_normal = transitionTime(POWER_STATE::NORMAL);
+        stepUntil(t_normal + 13000);
+        c.expect(bc::impl.state == POWER_STATE::NORMAL, "must stay NORMAL without the charging voltage");
+        expectStatuses(c, t_normal + 100, t_normal + 9900, STATUS_VOLTAGE_SEEN, "during the charge guard");
+        expectStatuses(c, t_normal + 10100, t_normal + 13000, STATUS_REQUESTING, "after the charge guard");
+        return c.finishSpec(name);
+    }
+
+    // R2: a battery the robot would not start charging is not asked for, even with the charging voltage present.
+    bool scenarioR2() {
+        const std::string name = "R2 NORMAL, rsoc 96: no request";
+        Checker c;
+        c.setExpected("status 0x01 for 13 s in NORMAL with rsoc 96");
+        if (!bootDocked(c, ADC_CHARGING_MV, 96)) {
+            return c.finishSpec(name);
+        }
+        const int64_t t_normal = transitionTime(POWER_STATE::NORMAL);
+        stepUntil(t_normal + 13000);
+        c.expect(bc::impl.state == POWER_STATE::NORMAL, "must stay NORMAL with rsoc 96");
+        expectStatuses(c, t_normal + 100, t_normal + 13000, STATUS_VOLTAGE_SEEN, "NORMAL with rsoc 96");
+        return c.finishSpec(name);
+    }
+
+    // R3: the 95 % limit is an entry condition only. A charge that crosses it is not withdrawn.
+    bool scenarioR3() {
+        const std::string name = "R3 AUTO_CHARGE, rsoc rises to 97: request kept";
+        Checker c;
+        c.setExpected("AUTO_CHARGE and status 0x03 for 5 s after rsoc reaches 97");
+        if (!bootDocked(c, ADC_CHARGING_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 600), "AUTO_CHARGE not reached");
+        const int64_t t_auto = zephyr_stubs::virtual_time_ms;
+        bmu_rsoc = 97;
+        stepUntil(t_auto + 5000);
+        c.expect(bc::impl.state == POWER_STATE::AUTO_CHARGE, "must still be AUTO_CHARGE at rsoc 97");
+        expectStatuses(c, t_auto + 100, t_auto + 5000, STATUS_REQUESTING, "charging past 95 %");
+        return c.finishSpec(name);
+    }
+
+    // R4: an emergency stop while docked withdraws the request. Bit 0 stays, so a previous charger, which switches
+    // on for any non-zero byte, still energises for this robot: that is unchanged, not fixed.
+    bool scenarioR4() {
+        const std::string name = "R4 NORMAL -> SUSPEND by ESW while docked: request withdrawn, bit 0 unchanged";
+        Checker c;
+        c.setExpected("status 0x03 before the ESW, 0x01 for 4 s in SUSPEND");
+        if (!bootDocked(c, ADC_SENSE_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        const int64_t t_normal = transitionTime(POWER_STATE::NORMAL);
+        stepUntil(t_normal + 13000);
+        expectStatuses(c, t_normal + 10100, t_normal + 13000, STATUS_REQUESTING, "before the ESW");
+        pressEsw(true);
+        c.expect(stepUntilState(POWER_STATE::SUSPEND, 10), "SUSPEND not reached");
+        const int64_t t_suspend = zephyr_stubs::virtual_time_ms;
+        stepUntil(t_suspend + 4000);
+        expectStatuses(c, t_suspend + 100, t_suspend + 4000, STATUS_VOLTAGE_SEEN, "in SUSPEND");
+        return c.finishSpec(name);
+    }
+
+    // R5: leaving AUTO_CHARGE withdraws the request in the forced heartbeat itself, which goes out before the new
+    // state is written. A full battery then never asks again.
+    bool scenarioR5() {
+        const std::string name = "R5 AUTO_CHARGE -> NORMAL by full charge: forced heartbeat withdrawn, none after";
+        Checker c;
+        c.setExpected("one forced heartbeat with status 0x01 at the exit, 0x01 for 13 s after it");
+        if (!bootDocked(c, ADC_CHARGING_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 600), "AUTO_CHARGE not reached");
+        stepPolls(100);
+        bmu_fault.fail_status1 = 0x40;
+        c.expect(stepUntilState(POWER_STATE::NORMAL, 40), "NORMAL not reached after full charge");
+        expectForcedStatus(c, STATUS_VOLTAGE_SEEN);
+        const int64_t t_back = transitions.back().poll_time;
+        stepUntil(t_back + 13000);
+        expectStatuses(c, t_back, t_back + 13000, STATUS_VOLTAGE_SEEN, "after a full charge");
+        return c.finishSpec(name);
+    }
+
+    // R6: the same for an exit that does not return to NORMAL.
+    bool scenarioR6() {
+        const std::string name = "R6 AUTO_CHARGE -> SUSPEND by ESW: forced heartbeat withdrawn";
+        Checker c;
+        c.setExpected("one forced heartbeat with status 0x01 at the exit, 0x01 for 4 s in SUSPEND");
+        if (!bootDocked(c, ADC_CHARGING_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 600), "AUTO_CHARGE not reached");
+        stepPolls(100);
+        pressEsw(true);
+        c.expect(stepUntilState(POWER_STATE::SUSPEND, 10), "SUSPEND not reached");
+        expectForcedStatus(c, STATUS_VOLTAGE_SEEN);
+        const int64_t t_suspend = transitions.back().poll_time;
+        stepUntil(t_suspend + 4000);
+        expectStatuses(c, t_suspend, t_suspend + 4000, STATUS_VOLTAGE_SEEN, "in SUSPEND");
+        return c.finishSpec(name);
+    }
+
+    // R7: what the robot does after a charge that never drew current. It stops, reports 0 through the 10 s charge
+    // guard, then asks again and re-enters. The robot does not limit retries; refusing one is the charger's decision.
+    bool scenarioR7() {
+        const std::string name = "R7 AUTO_CHARGE -> NORMAL by no current: request returns after the charge guard";
+        Checker c;
+        c.setExpected("forced 0x01 at the exit, 0x01 for 9.9 s, AUTO_CHARGE again 10.0-10.2 s after it, then 0x03");
+        if (!bootDocked(c, ADC_CHARGING_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 600), "AUTO_CHARGE not reached");
+        // The simulated BMU never reports a charging current, so the 10 s current check ends the charge.
+        c.expect(stepUntilState(POWER_STATE::NORMAL, 600), "NORMAL not reached after the current check");
+        expectForcedStatus(c, STATUS_VOLTAGE_SEEN);
+        const int64_t t_back = transitions.back().poll_time;
+        stepUntil(t_back + 9900);
+        c.expect(bc::impl.state == POWER_STATE::NORMAL, "must be NORMAL during the charge guard");
+        expectStatuses(c, t_back, t_back + 9900, STATUS_VOLTAGE_SEEN, "during the charge guard after the stop");
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 20), "AUTO_CHARGE not re-entered after the charge guard");
+        const int64_t t_again = transitions.back().poll_time;
+        c.expect(t_again >= t_back + 10000 && t_again <= t_back + 10200, "retry must follow the charge guard at once");
+        stepUntil(t_again + 3000);
+        expectStatuses(c, t_again + 100, t_again + 3000, STATUS_REQUESTING, "in the second AUTO_CHARGE");
+        return c.finishSpec(name);
+    }
+
+    // R8: a robot pulled off the charger reports nothing at all in its forced heartbeat: no voltage, so no request.
+    bool scenarioR8() {
+        const std::string name = "R8 AUTO_CHARGE -> NORMAL by undocking: forced heartbeat is 0";
+        Checker c;
+        c.setExpected("one forced heartbeat with status 0x00 at the exit");
+        if (!bootDocked(c, ADC_CHARGING_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 600), "AUTO_CHARGE not reached");
+        stepPolls(100);
+        lexxhard::adc_reader::stub_adc3_mv = 0;
+        c.expect(stepUntilState(POWER_STATE::NORMAL, 10), "NORMAL not reached after undocking");
+        expectForcedStatus(c, 0x00);
+        return c.finishSpec(name);
+    }
+
+    // R9: the request needs the docking, not just the voltage. A charger that never answers leaves the robot
+    // undocked by its own rule, so it would not accept a charge and does not ask for one.
+    bool scenarioR9() {
+        const std::string name = "R9 NORMAL, charger silent: no request";
+        Checker c;
+        c.setExpected("status 0x01 for 13 s in NORMAL while no heartbeat is answered");
+        charger_answers = false;
+        if (!bootDocked(c, ADC_SENSE_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        const int64_t t_normal = transitionTime(POWER_STATE::NORMAL);
+        stepUntil(t_normal + 13000);
+        c.expect(!bc::impl.ac.is_docked(), "the robot must not count itself docked");
+        expectStatuses(c, t_normal + 100, t_normal + 13000, STATUS_VOLTAGE_SEEN, "with a silent charger");
+        return c.finishSpec(name);
+    }
+
+    // R10: a battery that stops reporting. The robot would be asking on what the battery said five seconds ago, so
+    // it stops asking at the silence limit and asks again once the battery is heard.
+    bool scenarioR10() {
+        const std::string name = "R10 NORMAL, BMU silent: request withdrawn at the limit, back when heard";
+        Checker c;
+        c.setExpected("0x03, then 0x01 from 5.0-5.2 s into the silence for as long as it lasts, 0x03 again after");
+        if (!bootDocked(c, ADC_SENSE_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        const int64_t t_normal = transitionTime(POWER_STATE::NORMAL);
+        stepUntil(t_normal + 13000);
+        expectStatuses(c, t_normal + 10100, t_normal + 13000, STATUS_REQUESTING, "before the silence");
+        bmu_silent = true;
+        const int64_t t_silent = zephyr_stubs::virtual_time_ms;
+        stepUntil(t_silent + 20000);
+        expectStatuses(c, t_silent, t_silent + 4900, STATUS_REQUESTING, "inside the silence limit");
+        expectStatuses(c, t_silent + 5200, t_silent + 20000, STATUS_VOLTAGE_SEEN, "past the silence limit");
+        c.expect(bc::impl.state == POWER_STATE::NORMAL, "a silent battery must not change the power state");
+        bmu_silent = false;
+        const int64_t t_heard = zephyr_stubs::virtual_time_ms;
+        stepUntil(t_heard + 3000);
+        expectStatuses(c, t_heard + 1100, t_heard + 3000, STATUS_REQUESTING, "once the battery is heard again");
+        return c.finishSpec(name);
+    }
+
+    // R11: the same while charging. The charge ends at the silence limit with the request withdrawn in the forced
+    // heartbeat, the robot stays powered, and the charge guard running out does not bring the request back.
+    bool scenarioR11() {
+        const std::string name = "R11 AUTO_CHARGE, BMU silent: charge ends at the limit, no request while silent";
+        Checker c;
+        c.setExpected("NORMAL 5.00-5.04 s after the last frame, forced 0x01 at the exit, 0x01 for 13 s after it");
+        if (!bootDocked(c, ADC_CHARGING_MV, 50)) {
+            return c.finishSpec(name);
+        }
+        c.expect(stepUntilState(POWER_STATE::AUTO_CHARGE, 600), "AUTO_CHARGE not reached");
+        const int64_t t_charging = transitions.back().poll_time;
+        stepPolls(50);
+        bmu_silent = true;
+        // The limit runs from the last frame, which the step before this one fed.
+        const int64_t t_last_frame = zephyr_stubs::virtual_time_ms - STEP_MS;
+        c.expect(stepUntilState(POWER_STATE::NORMAL, 600), "NORMAL not reached after the battery went silent");
+        const int64_t t_back = transitions.back().poll_time;
+        c.expect(t_back >= t_last_frame + 5000 && t_back <= t_last_frame + 5000 + 2 * STEP_MS,
+                 "the charge must end at the silence limit");
+        // Otherwise this would be R7's exit, the 10 s current check, and prove nothing about the silence.
+        c.expect(t_back < t_charging + 9000, "the silence must end the charge before the current check does");
+        expectForcedStatus(c, STATUS_VOLTAGE_SEEN);
+        stepUntil(t_back + 13000);
+        c.expect(bc::impl.state == POWER_STATE::NORMAL, "must stay NORMAL while the battery is silent");
+        expectStatuses(c, t_back, t_back + 13000, STATUS_VOLTAGE_SEEN, "after the exit, past the charge guard");
+        return c.finishSpec(name);
+    }
+#endif
+
     bool runScenario(const int index, const int variant) {
         if (index == 5) {
             return scenario5Variant(static_cast<size_t>(variant));
@@ -1354,6 +1660,17 @@ namespace {
             case 31: return scenarioH73();
             case 32: return scenarioH74();
 #endif
+            case 33: return scenarioR1();
+            case 34: return scenarioR2();
+            case 35: return scenarioR3();
+            case 36: return scenarioR4();
+            case 37: return scenarioR5();
+            case 38: return scenarioR6();
+            case 39: return scenarioR7();
+            case 40: return scenarioR8();
+            case 41: return scenarioR9();
+            case 42: return scenarioR10();
+            case 43: return scenarioR11();
 #endif
 #if defined(ENABLE_PUSH_MODE) && defined(BYPASS_SAFETY_LIDAR_FOR_AUTOCHARGE_TEST)
             case 18: return scenarioP1LidarAbsent();
@@ -1397,11 +1714,7 @@ int main(int argc, char** argv) {
 #ifdef BC_NEW_BUILD
     std::cout << "=== Board Controller Baseline Test Suite (new source, " << BC_NEW_BUILD_NAME << ") ===" << std::endl;
     int same = 0, diff = 0, spec_pass = 0, spec_fail = 0, harness_errors = 0;
-#if defined(ENABLE_PUSH_MODE) && defined(BYPASS_SAFETY_LIDAR_FOR_AUTOCHARGE_TEST)
-    constexpr int LAST_SCENARIO = 32;
-#else
-    constexpr int LAST_SCENARIO = 32;
-#endif
+    constexpr int LAST_SCENARIO = 43;
     for (int index = 1; index <= LAST_SCENARIO; ++index) {
 #if !(defined(ENABLE_PUSH_MODE) && defined(BYPASS_SAFETY_LIDAR_FOR_AUTOCHARGE_TEST))
         if (index >= 18 && index <= 20) {
@@ -1409,7 +1722,7 @@ int main(int argc, char** argv) {
         }
 #endif
 #ifndef ENABLE_PUSH_MODE
-        if ((index >= 14 && index <= 16) || index >= 30) {
+        if ((index >= 14 && index <= 16) || (index >= 30 && index <= 32)) {
             continue;
         }
 #endif
