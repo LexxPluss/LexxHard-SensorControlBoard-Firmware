@@ -183,6 +183,23 @@ bool decode_frame_power_sequence(uint32_t id, const uint8_t (&data)[8], uint8_t 
     return true;  // unrecognized id: nothing to decode, not an error
 }
 
+void note_power_sequence_frame(power_sequence_heard &heard, const uint32_t id, const uint32_t now_ms) {
+    const int index{id == 0x100 ? 0 : id == 0x101 ? 1 : id == 0x113 ? 2 : -1};
+    if (index >= 0) {
+        heard.seen[index] = true;
+        heard.at_ms[index] = now_ms;
+    }
+}
+
+bool power_sequence_is_heard(const power_sequence_heard &heard, const uint32_t now_ms) {
+    for (int index{0}; index < 3; ++index) {
+        if (!heard.seen[index] || now_ms - heard.at_ms[index] >= POWER_SEQUENCE_SILENCE_LIMIT_MS) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool is_ok(const msg_0x100 &f100, const msg_0x101 &f101, const msg_0x113 &f113) {
     // AND: true only if no field has an abnormal bit. The original LIA1020
     // implementation (board_controller.cpp:902-905) used OR, which is only false

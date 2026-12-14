@@ -47,6 +47,15 @@ if(ENABLE_LCS AND ENABLE_PGV)
         "ENABLE_LCS and ENABLE_PGV both claim uart4 and the pgv_en/pgv_en_n pins: set ENABLE_PGV to 0")
 endif()
 
+# PE6 is SPI4 MOSI for the front-left LED strip; a board that uses it as the PLC DE has no strip.
+if(ENABLE_PLC_DE_ON_PE6 AND ENABLE_LED_STRIP)
+    message(FATAL_ERROR
+        "ENABLE_PLC_DE_ON_PE6 and ENABLE_LED_STRIP both claim PE6: set ENABLE_LED_STRIP to 0")
+endif()
+if(ENABLE_PLC_DE_ON_PE6)
+    list(APPEND EXTRA_DTC_OVERLAY_FILE ${CMAKE_CURRENT_LIST_DIR}/overlays/plc_de_on_pe6.overlay)
+endif()
+
 # The DTCM reservation that turns the watchdog tombstone into reserved memory rather than memory
 # nobody happens to use yet. Added here because Kconfig and the devicetree are fixed by
 # find_package(Zephyr) below, and applied to EVERY image rather than named per target: a build that
@@ -202,6 +211,9 @@ endif()
 
 if(ENABLE_LED_STRIP)
     add_definitions(-DENABLE_LED_STRIP)
+endif()
+if(DEFINED AUTO_CHARGE_DOCKED_TIMEOUT_MS)
+    add_definitions(-DAUTO_CHARGE_DOCKED_TIMEOUT_MS=${AUTO_CHARGE_DOCKED_TIMEOUT_MS})
 endif()
 
 if(ENABLE_INTERLOCK)
