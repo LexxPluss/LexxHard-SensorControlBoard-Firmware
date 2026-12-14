@@ -138,6 +138,87 @@ struct k_thread {};
 // Time constants
 constexpr int K_MSEC(int ms) { return ms; }
 constexpr int K_NO_WAIT = 0;
+constexpr int K_FOREVER = -1;
+
+// Sub-millisecond waits. The virtual clock has millisecond resolution, so they are only accumulated.
+struct k_usec_timeout { int64_t us; };
+constexpr k_usec_timeout K_USEC(int64_t us) { return {us}; }
+inline int32_t k_sleep(k_usec_timeout timeout) {
+    zephyr_stubs::usleep_total_us += timeout.us;
+    return 0;
+}
+inline void k_busy_wait(uint32_t us) { zephyr_stubs::usleep_total_us += us; }
+
+// Atomic bits. One host thread runs everything, so plain operations are atomic enough.
+using atomic_t = long;
+#define ATOMIC_INIT(value) (value)
+inline void atomic_set(atomic_t* target, long value) { *target = value; }
+inline long atomic_get(const atomic_t* target) { return *target; }
+inline void atomic_clear(atomic_t* target) { *target = 0; }
+inline void atomic_set_bit(atomic_t* target, int bit) { *target |= 1L << bit; }
+inline bool atomic_test_and_clear_bit(atomic_t* target, int bit) {
+    const bool was_set = (*target & (1L << bit)) != 0;
+    *target &= ~(1L << bit);
+    return was_set;
+}
+
+// Threads that loop on k_sem_take(K_FOREVER). k_sem_give() runs them at once, as if they preempted the giver,
+// which is the least convenient moment for the giver. A take that finds nothing ends the run until the next give.
+struct k_sem {
+    unsigned count = 0;
+    unsigned limit = 0;
+};
+#define K_THREAD_STACK_DEFINE(name, size) char name[size]
+#define K_THREAD_STACK_SIZEOF(name) sizeof(name)
+
+namespace zephyr_stubs {
+    struct ThreadBlocked {};
+    struct Thread {
+        void (*entry)(void*, void*, void*);
+        void* p1;
+        void* p2;
+        void* p3;
+    };
+    inline std::vector<Thread> threads;
+    inline bool thread_running = false;
+
+    inline void run_threads() {
+        if (thread_running) {
+            return;
+        }
+        thread_running = true;
+        for (std::size_t i = 0; i < threads.size(); ++i) {
+            try {
+                threads[i].entry(threads[i].p1, threads[i].p2, threads[i].p3);
+            } catch (const ThreadBlocked&) {
+            }
+        }
+        thread_running = false;
+    }
+} // namespace zephyr_stubs
+
+inline void k_sem_init(k_sem* sem, unsigned initial_count, unsigned limit) {
+    sem->count = initial_count;
+    sem->limit = limit;
+}
+inline void k_sem_give(k_sem* sem) {
+    if (sem->count < sem->limit) {
+        ++sem->count;
+    }
+    zephyr_stubs::run_threads();
+}
+inline int k_sem_take(k_sem* sem, int) {
+    if (sem->count == 0) {
+        throw zephyr_stubs::ThreadBlocked{};
+    }
+    --sem->count;
+    return 0;
+}
+inline void k_thread_create(k_thread*, char*, std::size_t, void (*entry)(void*, void*, void*), void* p1, void* p2,
+                            void* p3, int, int, int) {
+    zephyr_stubs::threads.push_back({entry, p1, p2, p3});
+}
+inline void k_thread_name_set(k_thread*, const char*) {}
 
 // GPIO support
 struct gpio_dt_spec {
