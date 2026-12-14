@@ -1,7 +1,7 @@
-# Feature flags for the PACO robot variant.
+# Feature flags for the Dasher robot variant.
 # Passed to west build via: -- -DFEATURES_FILE=cmake/features_dasher.cmake
 #
-# PACO uses a Roboteq SBLMG2360T motor driver with non-excitation electromagnetic brakes.
+# Dasher uses a Roboteq SBLMG2360T motor driver with non-excitation electromagnetic brakes.
 # ROS handles braking via CANopen (Gear Stop), so the firmware must not cut motor power
 # on bumper/sensor/manual-switch events.
 
